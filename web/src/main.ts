@@ -9,4 +9,5 @@ import './styles/calm.css';
 import './styles/lang-sheet.css';
 import './styles/market.css';
 import './styles/brand8.css';
+import './styles/journey.css';
 import './legacy/app.js';

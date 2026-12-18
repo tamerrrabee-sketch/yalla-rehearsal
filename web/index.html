@@ -7,13 +7,13 @@
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Yalla">
 <meta property="og:title" content="Yalla – Let’s go, Egypt">
-<meta property="og:description" content="One trusted app for every visitor to Egypt: verified guides and drivers, fixed prices, SOS and help in 6 languages.">
+<meta property="og:description" content="Explore Egypt, plan your trip, and find practical travel tools and emergency phone numbers.">
 <meta property="og:image" content="https://tamerrrabee-sketch.github.io/yalla-app/icons/og.jpg">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta property="og:url" content="https://tamerrrabee-sketch.github.io/yalla-app/">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="description" content="Yalla: one trusted app for every visitor to Egypt. Verified guides and drivers, fixed prices, SOS and help in your language.">
+<meta name="description" content="Yalla helps visitors explore Egypt, plan their trips, and find practical travel tools.">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://unpkg.com https://esm.sh https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://unpkg.com; style-src-elem 'self' https://fonts.googleapis.com https://unpkg.com; style-src-attr 'unsafe-inline'; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https://tile.openstreetmap.org https://*.tile.openstreetmap.org https://unpkg.com https://api.qrserver.com; connect-src 'self' https://esm.sh https://mvpwzobxuijvntcgvdru.supabase.co wss://mvpwzobxuijvntcgvdru.supabase.co https://api.open-meteo.com https://air-quality-api.open-meteo.com https://api.aladhan.com https://date.nager.at https://overpass-api.de https://open.er-api.com https://unpkg.com https://fonts.googleapis.com https://fonts.gstatic.com; frame-src https://challenges.cloudflare.com; worker-src 'self'; manifest-src 'self'; media-src 'self' data: blob:; object-src 'none'; base-uri 'self'; form-action 'self'">
 <meta name="referrer" content="strict-origin-when-cross-origin">
 <link rel="manifest" href="manifest.webmanifest">
@@ -23,7 +23,7 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="apple-mobile-web-app-title" content="Yalla">
-<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link rel="preload" as="image" href="photos/pyramids.webp" fetchpriority="high">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link rel="preload" as="image" href="photos/pyramids-hero-s.webp" imagesrcset="photos/pyramids-hero-s.webp 820w, photos/pyramids-hero.webp 1440w" imagesizes="(min-width:1000px) 58vw, 100vw" fetchpriority="high">
 
 <script src="config.js" vite-ignore></script>
 <script type="module" src="js/cloud.js" vite-ignore></script>
@@ -31,7 +31,8 @@
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:wght@600&display=optional" media="print" data-async-font><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&display=swap" media="print" data-async-font><noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&display=swap"></noscript>
 </head>
 <body>
-<div id="app" aria-live="polite"></div>
+<div id="app"></div>
+<div class="sr-only" role="region" aria-label="Page updates"><div id="route-announcement" role="status" aria-live="polite" aria-atomic="true"></div></div>
 <script type="module" src="/src/main.ts"></script>
 </body>
 </html>

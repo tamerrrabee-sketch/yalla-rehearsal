@@ -46,9 +46,13 @@ async def open_page(b, lang, width=390, seed=SEED, tz='Asia/Riyadh'):
     host = BASE.rstrip('/')
     async def route(r):
         u = r.request.url
+        if u == BASE + 'config.js':
+            return await r.fulfill(body='window.YALLA_CONFIG={supabaseUrl:"https://fixture.invalid",supabaseAnonKey:"fixture-key"}', content_type='application/javascript')
         if u.startswith('https://esm.sh/@supabase/supabase-js'):
             return await r.fulfill(body=FAKE, content_type='application/javascript', headers={'access-control-allow-origin': '*'})
-        if u.startswith(host) or 'fonts.g' in u:
+        if 'fonts.g' in u:
+            return await r.abort()
+        if u.startswith(host):
             return await r.continue_()
         leaks.append(u); return await r.abort()
     await pg.route('**/*', route)

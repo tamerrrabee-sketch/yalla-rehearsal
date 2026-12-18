@@ -93,16 +93,14 @@ describe('privacy page matches what is sent', () => {
 });
 
 describe('terms match the cancel rule and the booking flow', () => {
-  const H = 3600 * 1000;
-  test('the app cancels up to 24 hours before, not later', () => {
-    const now = Date.now();
-    expect(apps.en.m.canCancel({ status: 'confirmed', when: new Date(now + 25 * H).toISOString() })).toBe(true);
-    expect(apps.en.m.canCancel({ status: 'confirmed', when: new Date(now + 23 * H).toISOString() })).toBe(false);
+  test('the app does not treat a local estimate as cancellable', () => {
+    expect(apps.en.m.canCancel({ status: 'confirmed' })).toBe(false);
+    expect(apps.en.m.canCancel({ cloudId: 'server1', status: 'confirmed' })).toBe(true);
   });
   for (const l of LANGS) {
-    test(`${l}: the terms state the 24-hour rule and the 6-digit start code`, () => {
+    test(`${l}: the terms avoid an unenforced cutoff and explain the 6-digit start code`, () => {
       const s = String(apps[l].api.t('termsL'));
-      expect(s).toMatch(/24|٢٤/);
+      expect(s).not.toMatch(/24|٢٤/);
       expect(s).toMatch(/6|٦/);
       expect(s.split('|').length).toBe(9);
     });

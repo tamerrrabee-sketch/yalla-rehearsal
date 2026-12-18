@@ -1,5 +1,5 @@
 // Phase 11: medical visit planner, appointments calendar, memories merge, team alerts, inbox, verified badge.
-import { describe, expect, test } from 'vitest';
+import { afterEach, describe, expect, test } from 'vitest';
 import { boot, settle, LANGS } from './boot';
 
 describe('medical visit planner', () => {
@@ -69,11 +69,13 @@ describe('memories backup merge', () => {
 });
 
 describe('team alerts and inbox', () => {
+  afterEach(() => { delete (window as any).YC; });
   const alert = (over: object = {}) => ({ id: 7, level: 'closure', title_en: 'Museum closed today', title_ar: 'المتحف مقفول النهارده', body_en: 'Closed for an event.', body_ar: 'مقفول لحدث.',
     place_key: 'gem', city: 'cairo', posted_at: new Date(Date.now() - 3600000).toISOString(), ends_at: new Date(Date.now() + 3600000).toISOString(), ...over });
   test('Home shows active alerts with who posted and when; place page shows its own; Arabic used when present', async () => {
-    (window as any).YC = { enabled: true, alerts: async () => ({ ok: true, rows: [alert(), alert({ id: 8, level: 'info', title_en: 'Ring road traffic', place_key: null })] }) };
+    const cloud = { enabled: true, alerts: async () => ({ ok: true, rows: [alert(), alert({ id: 8, level: 'info', title_en: 'Ring road traffic', place_key: null })] }) };
     const a = await boot({ lang: 'en' });
+    (window as any).YC = cloud;
     const { loadAlerts } = await import('../src/views/alerts.js');
     await loadAlerts(true); a.api.go('home', {}); await settle();
     let h = a.html();
@@ -83,10 +85,11 @@ describe('team alerts and inbox', () => {
     expect(h.indexOf('Museum closed today')).toBeLessThan(h.indexOf('Ring road traffic'));
     a.api.go('place', { id: 'gem' }); await settle(); h = a.html();
     expect(h).toContain('Museum closed today'); expect(h).not.toContain('Ring road traffic');
+    delete (window as any).YC;
     const b = await boot({ lang: 'ar' });
+    (window as any).YC = cloud;
     const m2 = await import('../src/views/alerts.js'); await m2.loadAlerts(true); b.api.go('home', {}); await settle();
     expect(b.html()).toContain('المتحف مقفول النهارده');
-    delete (window as any).YC;
   });
   test('expired alerts never show, even from the saved copy', async () => {
     localStorage.clear();

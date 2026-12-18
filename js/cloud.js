@@ -1,6 +1,6 @@
 // Yalla cloud layer: Supabase (free tier) for accounts, bookings, reports, SOS and the provider list.
-// The app works fully offline without it: everything is saved on the phone first, then synced.
-// Failed writes wait in an outbox and are retried when the phone is back online.
+// Travel tools work offline. Booking, cancellation, applications and SOS require a live connection.
+// Only explicitly supported background writes go through the outbox.
 const cfg = window.YALLA_CONFIG || {};
 const YC = { enabled: false, user: null, ready: false };
 window.YC = YC;
@@ -8,10 +8,16 @@ window.YC = YC;
 const OUTBOX = 'yalla-outbox';
 const emit = () => window.dispatchEvent(new Event('yalla-cloud'));
 const appReady = () => new Promise(res => (window.YallaApp ? res() : window.addEventListener('yalla-app-ready', res, { once: true })));
-const toast = m => window.YallaApp && window.YallaApp.toast(m);
 const ar = () => window.YallaApp && window.YallaApp.state().lang === 'ar';
 const S0 = () => window.YallaApp.state();
-const msgT = k => (window.YallaApp && window.YallaApp.t ? window.YallaApp.t(k) : k);
+const inactiveJobs = new Set(['booking', 'cancel', 'sos', 'apply', 'care']);
+// Old versions queued sensitive or time-critical work. Do not transmit it on upgrade.
+try {
+  const jobs = JSON.parse(localStorage.getItem(OUTBOX) || '[]');
+  if (Array.isArray(jobs) && jobs.some(j => inactiveJobs.has(j?.t))) {
+    localStorage.setItem(OUTBOX, JSON.stringify(jobs.filter(j => !inactiveJobs.has(j?.t))));
+  }
+} catch (_) { /* local storage is optional */ }
 
 // Everything below is a no-op until the Supabase URL and anon key are set in config.js
 const noop = async () => ({ ok: false, msg: 'Cloud sync is not set up yet.' });
@@ -31,7 +37,9 @@ Object.assign(YC, { renewCode: async () => null, logError: () => {}, saveCare: n
 
 if (!(cfg.supabaseUrl && cfg.supabaseAnonKey && !cfg.supabaseUrl.includes('YOUR-'))) sbReady(null);
 else {
-  const { createClient } = await import('https://esm.sh/@supabase/supabase-js@2.120.0');
+  const { createClient } = await import('https://esm.sh/@supabase/supabase-js@2.120.0').catch(() => ({ createClient: null }));
+  if (!createClient) sbReady(null);
+  else {
   const sb = createClient(cfg.supabaseUrl, cfg.supabaseAnonKey, {
     auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true, storageKey: 'yalla-auth' }
   });
@@ -40,7 +48,7 @@ else {
   sbReady(sb);
 
   const outbox = {
-    read() { try { return JSON.parse(localStorage.getItem(OUTBOX) || '[]'); } catch (_) { return []; } },
+    read() { try { const jobs = JSON.parse(localStorage.getItem(OUTBOX) || '[]'); return Array.isArray(jobs) ? jobs.filter(j => j && !inactiveJobs.has(j.t)) : []; } catch (_) { return []; } },
     write(a) { try { localStorage.setItem(OUTBOX, JSON.stringify(a)); } catch (_) {} },
     push(job) { const a = this.read(); a.push(job); this.write(a); }
   };
@@ -72,6 +80,7 @@ else {
     userJob = userJob || (async () => {
       const { data } = await sb.auth.getSession();
       if (data.session) { YC.user = data.session.user; return YC.user; }
+      YC.user = null;
       const captchaToken = await captcha();
       const r = await sb.auth.signInAnonymously({ options: { captchaToken } }).catch(e => ({ error: e }));
       if (!r.error && r.data && r.data.user) YC.user = r.data.user;
@@ -90,22 +99,17 @@ else {
     });
   }
 
-  // ---- writers (each returns quickly; the work continues in the background) ----
-  // Bookings are created by the server: it sets the price from the provider record and makes the start code.
-  // The same request id (client_ref) sent twice returns the first booking, so retries never double-book.
-  // Phase 4: a guide booking needs a free time the provider opened; the server checks it again and refuses a taken one.
-  const SLOT_GONE = ['slot_required', 'slot_unavailable', 'slot_full', 'slot_too_short', 'service_required', 'service_unavailable'];
-  const FINAL = ['demo_provider', 'provider_unavailable', 'bad_client_ref', ...SLOT_GONE];
+  // A booking is acknowledged only when create_booking returns its server row.
+  // A retry uses the same client_ref. Do not rotate a code silently on reconciliation.
+  const FINAL = /slot_required|slot_unavailable|slot_full|slot_too_short|service_required|service_unavailable|demo_provider|provider_unavailable|bad_client_ref|too_many_bookings/;
   async function insertBooking(b) {
     const { data, error } = await sb.rpc('create_booking', { p_client_ref: b.id, p_provider_id: b.pid,
       p_scheduled_for: b.when || null, p_visitor_name: ((S0().profile.name || '').trim().split(/\s+/)[0] || '').slice(0, 80) || null,
       p_meeting_point: (b.meet || '').slice(0, 200) || null, p_service_id: b.serviceId || null, p_slot_id: b.slotId || null });
-    if (error) { if (FINAL.some(k => (error.message || '').includes(k))) return { final: error.message }; throw error; }
+    if (error) return { ok: false, code: FINAL.test(error.message || '') ? 'rejected' : 'unknown' };
     const row = Array.isArray(data) ? data[0] : data;
-    if (!row) throw new Error('no booking returned');
-    let code = row.start_code;
-    if (!code && !b.code) code = (await sb.rpc('renew_start_code', { p_booking: row.booking_id })).data || '';
-    return { id: row.booking_id, code, total: row.total_egp };
+    if (!row?.booking_id || typeof row.status !== 'string') return { ok: false, code: 'unknown' };
+    return { ok: true, id: row.booking_id, code: row.start_code || '', total: row.total_egp, status: row.status };
   }
   async function insertReport(r, cloudBookingId) {
     const { error } = await sb.from('reports').insert({ case_no: r.id, type: r.type, details: r.text || '', booking_id: cloudBookingId || null });
@@ -123,33 +127,14 @@ else {
   async function run(job) {
     if (!(await ensureUser())) throw new Error('no user');
     const S = window.YallaApp.state();
-    if (job.t === 'booking') {
-      const b = S.bookings.find(x => x.id === job.id); if (!b || b.cloudId || !b.pid) return;   // rides are not sent to providers yet
-      const res = await insertBooking(b);
-      if (res.final) { b.status = 'cancelled'; b.syncErr = res.final; window.YallaApp.save(); toast(msgT(SLOT_GONE.some(k => res.final.includes(k)) ? 'ckGone' : 'bookFail')); window.YallaApp.render && window.YallaApp.render(); return; }
-      b.cloudId = res.id; if (res.code) b.code = res.code; if (Number.isFinite(res.total)) b.total = res.total;
-      window.YallaApp.save(); window.YallaApp.render && window.YallaApp.render();
-    } else if (job.t === 'report') {
+    if (job.t === 'report') {
       const r = S.reports.find(x => x.id === job.id); if (!r || r.synced) return;
       const b = r.booking ? S.bookings.find(x => x.id === r.booking) : null;
       await insertReport(r, b && b.cloudId); r.synced = true; window.YallaApp.save();
-    } else if (job.t === 'sos') {
-      await insertSOS(job.pos ? { coords: job.pos } : null, job.booking ? { id: job.booking } : null);
-    } else if (job.t === 'cancel') {
-      const b = S.bookings.find(x => x.id === job.id); if (!b || !b.cloudId) return;
-      const { data, error } = await sb.rpc('cancel_booking', { p_booking: b.cloudId });
-      if (error) throw error;
-      if (data !== 'ok') { await pullBookings(); return; }   // already started: the server's status wins
     } else if (job.t === 'review') {
       // only for the visitor's own completed booking, once (checked by the server)
       if (!job.data.booking_id) return;
       const { error } = await sb.rpc('submit_review', { p_booking: job.data.booking_id, p_stars: job.data.stars, p_comment: job.data.comment || null });
-      if (error) throw error;
-    } else if (job.t === 'care') {
-      const { error } = await sb.from('care_requests').insert(job.data);
-      if (error) throw error;
-    } else if (job.t === 'apply') {
-      const { error } = await sb.from('provider_applications').insert(job.data);
       if (error) throw error;
     } else if (job.t === 'profile') {
       const { error } = await sb.from('profiles').upsert({ id: YC.user.id, ...job.data });
@@ -160,28 +145,62 @@ else {
     try { await run(job); emit(); return true; }
     catch (e) { outbox.push(job); return false; }
   }
-  async function flush() {
+  let flushJob;
+  function flush() {
+    if (!flushJob) flushJob = flushOnce().finally(() => { flushJob = null; });
+    return flushJob;
+  }
+  async function flushOnce() {
     const jobs = outbox.read(); if (!jobs.length || !navigator.onLine) return;
     outbox.write([]);
     for (const j of jobs) { try { await run(j); } catch (_) { outbox.push(j); } }
     emit();
   }
 
-  YC.saveBooking = b => enqueue({ t: 'booking', id: b.id });
+  async function onlineWrite(task) {
+    if (!navigator.onLine) return { ok: false, code: 'offline' };
+    try {
+      const user = await ensureUser();
+      if (!user) return { ok: false, code: 'auth' };
+      return await task(user);
+    } catch (_) { return { ok: false, code: 'unknown' }; }
+  }
+  YC.saveBooking = b => onlineWrite(user => {
+    if (b.cloudOwner && b.cloudOwner !== user.id) return { ok: false, code: 'account' };
+    b.cloudOwner = user.id;
+    window.YallaApp.save();
+    return insertBooking(b);
+  });
   YC.saveReport = r => enqueue({ t: 'report', id: r.id });
-  YC.saveApplication = a => enqueue({ t: 'apply', data: a });
-  YC.saveCare = r => enqueue({ t: 'care', data: r });
-  YC.cancelBooking = b => enqueue({ t: 'cancel', id: b.id });
+  YC.saveApplication = a => onlineWrite(async user => {
+    const { error } = await sb.from('provider_applications').insert({ ...a, user_id: user.id });
+    return error ? { ok: false, code: 'unknown' } : { ok: true };
+  });
+  YC.saveCare = r => onlineWrite(async user => {
+    const { error } = await sb.from('care_requests').insert({ ...r, user_id: user.id });
+    return error ? { ok: false, code: 'unknown' } : { ok: true };
+  });
+  YC.cancelBooking = b => onlineWrite(async user => {
+    if (!b.cloudId || (b.cloudOwner && b.cloudOwner !== user.id)) return { ok: false, code: 'account' };
+    const { data, error } = await sb.rpc('cancel_booking', { p_booking: b.cloudId });
+    if (error) return { ok: false, code: 'unknown' };
+    if (data !== 'ok') { await pullBookings(); return { ok: false, code: 'rejected' }; }
+    return { ok: true };
+  });
   YC.saveReview = r => enqueue({ t: 'review', data: r });
   // A fresh start code for the visitor's own open booking (new phone, or after too many wrong tries)
   YC.renewCode = async b => { if (!b.cloudId) return null; const { data, error } = await sb.rpc('renew_start_code', { p_booking: b.cloudId }); return error ? null : data; };
   YC.saveProfile = (p, lang) => enqueue({ t: 'profile', data: { name: p.name || null, nationality: p.nationality, purpose: p.purpose,
     travel_party: p.who, budget: p.budget, step_free: !!p.access, language: lang } });
-  YC.sendSOS = booking => new Promise(resolve => {
-    const send = pos => { YC.lastSosLoc = !!pos; return enqueue({ t: 'sos', booking: booking ? booking.id : null,
-      pos: pos ? { latitude: pos.coords.latitude, longitude: pos.coords.longitude, accuracy: pos.coords.accuracy } : null }).then(resolve); };
-    if (!navigator.geolocation) return send(null);
-    navigator.geolocation.getCurrentPosition(send, () => send(null), { enableHighAccuracy: true, timeout: 8000, maximumAge: 60000 });
+  YC.sendSOS = () => onlineWrite(async () => {
+    const pos = await new Promise(resolve => {
+      if (!navigator.geolocation) return resolve(null);
+      navigator.geolocation.getCurrentPosition(resolve, () => resolve(null),
+        { enableHighAccuracy: true, timeout: 8000, maximumAge: 0 });
+    });
+    // Never persist coordinates for a later send, and never attach an unrelated booking.
+    await insertSOS(pos, null);
+    return { ok: true, location: !!pos };
   });
 
   // ---- accounts ----
@@ -343,14 +362,18 @@ else {
   // Apply a booking row from the database (status changes made by the provider or the team).
   function applyRow(row) {
     const S = window.YallaApp.state();
-    let b = S.bookings.find(x => x.cloudId === row.id || (row.local_id && x.id === row.local_id));
+    const ref = row.client_ref || row.local_id;
+    let b = S.bookings.find(x => x.cloudId === row.id || (ref && x.id === ref && (!x.cloudOwner || x.cloudOwner === row.user_id)));
     if (!b) {
-      b = { id: row.local_id || ('c' + row.id), cloudId: row.id, kind: row.kind, ride: row.ride, pid: row.provider_id, title: row.title, sub: row.subtitle,
+      b = { id: 'c' + row.id, cloudId: row.id, cloudOwner: row.user_id, kind: row.kind, ride: row.ride, pid: row.provider_id, title: row.title, sub: row.subtitle,
         total: row.total_egp, code: '', status: row.status, when: row.scheduled_for || '', meet: row.meeting_point || '' };
       S.bookings.push(b); return true;
     }
     const prev = b.status; let changed = false;
     if (!b.cloudId) { b.cloudId = row.id; changed = true; }
+    if (row.user_id && b.cloudOwner !== row.user_id) { b.cloudOwner = row.user_id; changed = true; }
+    if (Number.isFinite(row.total_egp) && b.total !== row.total_egp) { b.total = row.total_egp; changed = true; }
+    if (!['confirmed', 'accepted'].includes(row.status) && b.code) { b.code = ''; changed = true; }
     // the phone's own "reported" mark stays; everything else follows the database
     if (row.status !== prev && !(prev === 'reported' && row.status !== 'cancelled')) { b.status = row.status; changed = true; }
     if ((row.provider_note || '') !== (b.pnote || '')) { b.pnote = row.provider_note || ''; changed = true; }
@@ -358,8 +381,10 @@ else {
     return changed;
   }
   async function pullBookings() {
+    const uid = YC.user?.id;
+    if (!uid) return;
     const { data, error } = await sb.from('bookings').select('*').order('created_at');
-    if (error || !data) return;
+    if (error || !data || YC.user?.id !== uid) return;
     let ch = false; for (const row of data) ch = applyRow(row) || ch;
     if (ch) { window.YallaApp.save(); emit(); }
   }
@@ -367,8 +392,9 @@ else {
   let liveCh = null;
   function liveBookings() {
     if (!YC.user || liveCh) return;
-    liveCh = sb.channel('my-bookings-' + YC.user.id).on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'bookings', filter: 'user_id=eq.' + YC.user.id },
-      p => { if (p.new && applyRow(p.new)) { window.YallaApp.save(); emit(); } }).subscribe();
+    const uid = YC.user.id;
+    liveCh = sb.channel('my-bookings-' + uid).on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'bookings', filter: 'user_id=eq.' + YC.user.id },
+      p => { if (YC.user?.id === uid && p.new && applyRow(p.new)) { window.YallaApp.save(); emit(); } }).subscribe();
   }
   // backup when live updates are not available: check open bookings every minute
   setInterval(() => {
@@ -386,7 +412,7 @@ else {
       svc: { en: p.service_en, ar: p.service_ar || p.service_en }, bio: { en: p.bio_en || '', ar: p.bio_ar || p.bio_en || '' } })));
   }
 
-  sb.auth.onAuthStateChange((_e, session) => { const old = YC.user && YC.user.id; YC.user = session ? session.user : null; if (YC.user && YC.user.id !== old) { if (liveCh) { sb.removeChannel(liveCh); liveCh = null; } liveBookings(); } emit(); });
+  sb.auth.onAuthStateChange((_e, session) => { const old = YC.user && YC.user.id; YC.user = session ? session.user : null; if (YC.user?.id !== old) { if (liveCh) { sb.removeChannel(liveCh); liveCh = null; } liveBookings(); } emit(); });
   window.addEventListener('online', flush);
 
   await appReady();
@@ -396,4 +422,5 @@ else {
   loadProviders().catch(() => {});
   flush().catch(() => {}).then(() => pullBookings()).catch(() => {});
   liveBookings();
+}
 }

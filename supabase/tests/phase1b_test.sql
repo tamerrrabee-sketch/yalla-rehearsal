@@ -1,6 +1,8 @@
 -- Tests for 20261214_02: SOS escalation timing and the error-log rate limit.
 \set ON_ERROR_STOP on
+begin;
 set client_min_messages = warning;
+insert into public.app_settings (key,value) values ('sos_notifications_enabled','true') on conflict (key) do update set value=excluded.value;
 insert into public.app_settings (key, value) values ('ntfy_topic', 'test-topic-xyz') on conflict (key) do update set value = excluded.value;
 insert into auth.users (id, email, email_confirmed_at) values ('00000000-0000-0000-0000-0000000000c1', 'sos@test.local', now()) on conflict do nothing;
 delete from public.sos_events where user_id = '00000000-0000-0000-0000-0000000000c1';
@@ -46,4 +48,5 @@ do $$ begin
   assert (select status = 'new' and acknowledged_at is null from public.sos_events where user_id = '00000000-0000-0000-0000-0000000000c1' order by created_at desc limit 1), 'S2 SOS status chosen by visitor';
   raise notice 'status on insert ok';
 end $$;
+rollback;
 select 'ALL PHASE 1B TESTS PASSED' as result;

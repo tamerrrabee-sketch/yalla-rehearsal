@@ -2,7 +2,7 @@
    provider's services (if any) and one of the free times the provider opened; nothing is bookable without a free time
    (no invented availability). Free times and services come from the database through window.YC.freeTimes (js/cloud.js);
    create_booking checks the time and the price again on the server. */
-import { LOCALE, S, V, conv, egp, esc, ic, minWhen, render, steps, t, topbar, view } from '../legacy/app.js';
+import { LOCALE, S, V, conv, egp, esc, render, steps, t, topbar, view } from '../legacy/app.js';
 
 const CAIRO = 'Africa/Cairo';
 const mins = s => Math.round((new Date(s.ends_at) - new Date(s.starts_at)) / 60000);
@@ -66,21 +66,23 @@ function guideBody(b) {
   if (av.st === 'off') return `<div class="card stack" style="gap:10px"><div class="small" role="status">${t('ckOff')}</div><button class="btn sec" data-act="ckRetry">${t('retry')}</button></div>`;
   if (!av.slots.length) return `<div class="card stack" style="gap:6px" role="status"><div class="b">${t('ckNone')}</div><div class="small muted" style="line-height:1.5">${t('ckNoneD')}</div></div>`;
   const tot = price(b);
-  return `<div class="card stack" style="gap:12px">${servicesHtml(b)}${slotsHtml(b)}<div class="row between small" style="gap:10px"><label for="c-meet">${t('meetPt')}</label><input id="c-meet" maxlength="200" placeholder="${t('meetPh')}" style="flex:1;max-width:240px;height:40px" value="${esc(S.profile.hotel || '')}"></div><div class="row between small"><label for="c-ppl">${t('people')}</label><select id="c-ppl" style="width:90px;height:40px"><option>1</option><option>2</option><option>3</option><option>4</option></select></div><hr class="s">
+  return `<div class="card stack" style="gap:12px">${servicesHtml(b)}${slotsHtml(b)}<div class="row between small" style="gap:10px"><label for="c-meet">${t('meetPt')}</label><input id="c-meet" maxlength="200" placeholder="${t('meetPh')}" style="flex:1;max-width:240px;height:40px" value="${esc(S.profile.hotel || '')}"></div><hr class="s">
  <div class="row between small"><span id="ck-l1" dir="auto">${esc(b.av.services.length ? svName(b.av.services.find(x => x.id === b.sv)) : b.lines[0][0])}</span><span id="ck-p1">${egp(tot)}</span></div><div class="row between small"><span>${esc(t('feeIncl'))}</span><span>${egp(0)}</span></div><hr class="s"><div class="row between b" style="font-size:17px"><span>${t('total')}</span><span id="ck-tot">${egp(tot)}</span></div><div class="row between xs muted" id="ck-cv"${conv(tot) ? '' : ' hidden'}><span>${t('inCurrency')} (live rate)</span><span id="ck-cvv">${conv(tot) || ''}</span></div></div>
- <div class="info row" style="align-items:flex-start">${ic('shield', '#0A4F4D', 26)}<div><b>${t('guarantee')}.</b> ${t('guaranteeD')}</div></div><div class="xs muted" style="line-height:1.5">${t('cancelPolicy')}</div>
- <button class="btn" data-act="pay" id="ck-pay">${t('pay')} ${egp(tot)}</button><div class="xs muted" style="text-align:center">${t('payNote')}</div>`;
+<div class="xs muted" style="line-height:1.5">${t('cancelPolicy')}</div>
+ <button class="btn" data-act="pay" id="ck-pay">${t('pay')} · ${egp(tot)}</button><div class="xs muted" style="text-align:center">${t('payNote')}</div>`;
 }
 
 // Changing the service updates the price and which free times are long enough, without re-rendering (keeps focus).
 function onChange(e) {
   const el = e.target;
   if (view.name !== 'checkout' || !el || el.name !== 'c-sv') return;
-  const b = view.p; b.sv = el.value;
+  const b = view.p;
+  const sv = b.av?.services?.find(x => x.id === el.value);
+  if (!sv) return;
+  b.sv = sv.id;
   const tot = price(b), need = svMin(b);
-  const sv = b.av.services.find(x => x.id === b.sv);
   const set = (id, v) => { const n = document.getElementById(id); if (n) n.textContent = v; };
-  set('ck-l1', svName(sv)); set('ck-p1', egp(tot)); set('ck-tot', egp(tot)); set('ck-pay', `${t('pay')} ${egp(tot)}`);
+  set('ck-l1', svName(sv)); set('ck-p1', egp(tot)); set('ck-tot', egp(tot)); set('ck-pay', `${t('pay')} · ${egp(tot)}`);
   const cv = document.getElementById('ck-cv'); if (cv) { cv.hidden = !conv(tot); set('ck-cvv', conv(tot) || ''); }
   document.querySelectorAll('input[name="c-sl"]').forEach(r => {
     const short = need && +r.dataset.min < need; const lab = r.closest('.ck-opt');
@@ -96,16 +98,21 @@ function onClick(e) {
 
 let wired = false;
 export function install_checkout_1() {
-  if (!wired) { wired = true; document.addEventListener('change', onChange); document.addEventListener('click', onClick); }
+  if (!wired) {
+    const root = document.getElementById('app');
+    wired = true;
+    root.addEventListener('change', onChange);
+    root.addEventListener('click', onClick);
+  }
   V.checkout = () => {
     const b = view.p;
-    const head = topbar(t('checkoutT')) + `<main class="stack">${steps(1)}<div class="card row"><div class="avatar">${b.initial}</div><div><div class="b">${esc(b.title)}</div><div class="small muted">${esc(b.sub)}</div></div></div>`;
+    const head = topbar(t(b.pid?'checkoutT':'status_local')) + `<main class="stack">${b.pid?steps(1):''}<div class="card row"><div class="avatar" aria-hidden="true">${esc(b.initial||'')}</div><div><div class="b">${esc(b.title)}</div><div class="small muted">${esc(b.sub)}</div></div></div>`;
     if (b.kind === 'guide') return head + `\n ${guideBody(b)}</main>`;
     const lines = b.lines; const tot = lines.reduce((s, l) => s + l[1], 0);
     return head + `
- <div class="card stack" style="gap:10px"><div class="row between small"><span>${t('when')}</span><input type="datetime-local" id="c-when" aria-label="${t('when')}" min="${minWhen()}" style="width:auto;height:40px"></div><div class="row between small" style="gap:10px"><span>${t('meetPt')}</span><input id="c-meet" maxlength="200" placeholder="${t('meetPh')}" style="flex:1;max-width:240px;height:40px" value="${esc(S.profile.hotel||'')}"></div><hr class="s">
- ${lines.map(l=>`<div class="row between small"><span>${esc(l[0])}</span><span>${egp(l[1])}</span></div>`).join('')}<hr class="s"><div class="row between b" style="font-size:17px"><span>${t('total')}</span><span>${egp(tot)}</span></div>${conv(tot)?`<div class="row between xs muted"><span>${t('inCurrency')} (live rate)</span><span>${conv(tot)}</span></div>`:''}</div>
- <div class="info row" style="align-items:flex-start">${ic('shield','#0A4F4D',26)}<div><b>${t('guarantee')}.</b> ${t('guaranteeD')}</div></div><div class="xs muted" style="line-height:1.5">${t('cancelPolicy')}</div>
- <button class="btn" data-act="pay">${t('pay')} ${egp(tot)}</button><div class="xs muted" style="text-align:center">${t('payNote')}</div></main>`;
+ <div class="card stack" style="gap:10px">
+ ${lines.map(l=>`<div class="row between small"><span>${esc(l[0])}</span><span>${egp(l[1])}</span></div>`).join('')}<hr class="s"><div class="row between b" style="font-size:17px"><span>${t('estimate')}</span><span>${egp(tot)}</span></div>${conv(tot)?`<div class="row between xs muted"><span>${t('inCurrency')} (live rate)</span><span>${conv(tot)}</span></div>`:''}</div>
+<div class="xs muted" style="line-height:1.5">${t('cancelPolicy')}</div>
+ <div class="card" role="note">${t('estimateOnlyD')}</div><button class="btn" data-act="nav" data-v="home">${t('home')}</button></main>`;
   };
 }

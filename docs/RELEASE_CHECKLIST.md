@@ -1,12 +1,9 @@
 # Release checklist
 
-1. Work on a branch; never on `main`.
-2. `cd web && npm ci && npm test && npm run build`.
-3. Serve `web/dist` on :8765 and run: `tests/smoke.py`, `tests/golden/snapshot.py check` (re-record only for intended changes and say so in CHANGELOG), `tests/lazy_check.py`, `tests/ui_check.py axe`, `tests/admin_check.py`, `tests/provider_check.py`.
-4. Look at screenshots at 390 and 1280 px (light, dark, Arabic) for the screens you changed.
-5. Bump `const VERSION` in `sw.js` so phones get the update banner.
-6. Database change? Migration + rollback in `supabase/`, SQL tests on staging first, production snapshot, then apply. Never destructive without owner approval.
-7. Update `docs/CHANGELOG.md` (and DECISIONS / FEATURE_STATUS_MATRIX if status changed).
-8. **Owner approval in chat**, then fast-forward `main` and push.
-9. Wait for "Deploy app to GitHub Pages" = success; check the live `sw.js` version and open the live app (no page errors).
-10. Rollback: `git revert` the release commit on `main` and push; the previous service worker version takes over on next open.
+1. Use a review branch. Protect `main` and require PR CI; verify those settings in the repository. Do not publish manually to bypass checks.
+2. Run `cd web && npm ci && npm test && npm run build`. On a loopback preview with production config disabled, run the browser checks in `.github/workflows/test.yml`. Inspect screenshots at mobile and desktop widths, including Arabic, dark mode and reduced motion. Review golden changes by route before accepting them.
+3. Run `bash supabase/tests/run_local.sh` only on a disposable local PostgreSQL instance using the shim. Compare the target staging migration ledger, permissions and extensions separately. Rehearse recovery using [the runbook](RECOVERY_RUNBOOK.md); changes to managed settings need an owner.
+4. Review SOS migration and rollback behavior with the operations owner. A rollback can restore the legacy notifier. Verify the staging transport, delivery and operator acknowledgment separately with synthetic events and an isolated topic. Verify regional emergency contact wording before launch. Do not press SOS or submit test bookings in production.
+5. Require owner-approved MFA, restricted team roles, cancellation semantics and legal/privacy copy and retention. Pilot vetted providers and verify availability, notifications, booking changes and pay-on-arrival. Leave online payment, refunds and settlement off until the approved provider and reconciliation are tested.
+6. Keep Android debug and iOS build checks separate from release signing. Test supported physical devices: install/upgrade, permissions, SOS calls without logging real events, offline behavior, Arabic layout and data deletion. Keep signing keys in authorized storage.
+7. With explicit owner approval, promote the reviewed version and verify only non-mutating production checks such as the home page, worker revision and uptime. Roll back app builds with a reviewed revert; the database rollback is a separate decision with protection for existing data and old notifier behavior.

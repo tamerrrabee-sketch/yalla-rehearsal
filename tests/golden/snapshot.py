@@ -12,7 +12,7 @@ no network (except the app's own files) and no cloud config, then records a SHA-
 Exit code 1 on any difference; diffs are written next to the scratch file named in the output.
 """
 import asyncio, gzip, hashlib, json, os, re, sys, pathlib
-from playwright.async_api import async_playwright
+from playwright.async_api import async_playwright, expect
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -37,6 +37,7 @@ def normalise(html):
     # the hero's decorative dust canvas sizes itself to the rendered hero, which depends on installed fonts
     html = re.sub(r'(<canvas class="h14dust"[^>]*?) width="\d+" height="\d+"', r'\1', html)
     html = re.sub(r' style="--px: [^"]*"', '', html)  # hero parallax offset depends on timing
+    html = html.replace('class="h14 fx"', 'class="h14"')  # decorative module is loaded asynchronously
     # reveal-on-scroll adds class "in" via IntersectionObserver: timing-dependent, not output
     html = re.sub(r'class="([^"]*\brv\b[^"]*)"',
                   lambda m: 'class="' + ' '.join(c for c in m.group(1).split() if c != 'in') + '"', html)
@@ -65,11 +66,13 @@ async def render_all():
                 return await r.abort()
             await pg.route('**/*', route)
             await pg.goto(BASE, wait_until='load'); await pg.wait_for_timeout(800)
-            await pg.click('.lang'); await pg.click(f'[data-act="pickLang"][data-l="{lang}"]'); await pg.wait_for_timeout(500)
+            await pg.click('.lang'); await pg.click(f'[data-act="pickLang"][data-l="{lang}"]')
+            await expect(pg.locator('html')).to_have_attribute('lang', lang, timeout=10000)
             for v in views:
                 name, arg = (v if isinstance(v, list) else [v, {}])
                 key = f'{lang}:{name}:{json.dumps(arg, sort_keys=True)}'
                 await pg.evaluate(f'YallaApp.go({json.dumps(name)},{json.dumps(arg)})'); await pg.wait_for_timeout(120)
+                await pg.locator('main[aria-busy="true"]').wait_for(state='detached')
                 out[key] = normalise(await pg.inner_html('#app'))
             await ctx.close()
         await b.close()

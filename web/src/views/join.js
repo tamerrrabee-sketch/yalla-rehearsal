@@ -9,5 +9,5 @@ V.join=()=>topbar(t('joinT'))+`<main class="stack"><div class="hero"><div class=
  <label class="f">${t('jLangs')}<input id="j-langs" placeholder="EN, DE, FR" dir="ltr"></label>
  <label class="f">${t('jLic')}<input id="j-lic" placeholder="${t('jLicPh')}"></label>
  <label class="check"><input type="checkbox" id="j-ok"> <span>${t('jOk')}</span></label>
- <button class="btn" data-act="joinSend">${t('jSend')}</button><div class="xs muted">${t('jNote')} <a href="#" data-act="go" data-v="privacy">${t('privT')}</a></div></main>`;
+ <button class="btn" data-act="joinSend">${t('jSend')}</button><div class="xs muted" role="note">${t('jNote')} ${t('jOnlineOnly')} <a href="#" data-act="go" data-v="privacy">${t('privT')}</a></div></main>`;
 }

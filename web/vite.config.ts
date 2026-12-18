@@ -3,6 +3,8 @@
 // icons, photos, provider/admin pages) are copied unchanged from the repository root.
 import { defineConfig, type Plugin } from 'vite';
 import { cpSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { runInNewContext } from 'node:vm';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -18,7 +20,7 @@ function copyStatic(): Plugin {
     apply: 'build',
     writeBundle(_opts, bundle) {
       // Every JS/CSS file of this build: the entry bundle and (step 6) one chunk per lazily loaded screen.
-      emitted = Object.keys(bundle).filter(n => /^[\w-]+\.(js|css)$/.test(n)).sort();
+      emitted = Object.keys(bundle).filter(n => /\.(js|css)$/.test(n)).sort();
     },
     closeBundle() {
       for (const f of STATIC) {
@@ -35,7 +37,20 @@ function copyStatic(): Plugin {
       const code = readFileSync(sw, 'utf8');
       const marker = "const SHELL = ['./', 'index.html', ";
       if (!code.includes(marker)) throw new Error('sw.js SHELL marker not found');
-      writeFileSync(sw, code.replace(marker, marker + bundle.map(n => `'${n}'`).join(', ') + ', '));
+      const withBundles = code.replace(marker, marker + bundle.map(n => JSON.stringify(n)).join(', ') + ', ');
+      const shell: string[] = runInNewContext(withBundles + '\nSHELL;', { self: { registration: { scope: 'https://local.invalid/' }, addEventListener() {} } });
+      if (!['./', 'index.html', ...bundle].every(n => shell.includes(n))) throw new Error('App shell is incomplete');
+      const hash = createHash('sha256').update(withBundles);
+      for (const n of shell.filter(n => n !== './')) {
+        if (!/^[\w./-]+$/.test(n) || n.split('/').includes('..') || n.startsWith('/')) throw new Error('invalid shell asset ' + n);
+        const file = resolve(HERE, 'dist', n);
+        if (!existsSync(file)) throw new Error('missing shell asset ' + n);
+        hash.update(readFileSync(file));
+      }
+      const rev = hash.digest('hex').slice(0, 12);
+      const final = withBundles.replace(/const VERSION = '(yalla-v\d+)'/, `const VERSION = '$1-${rev}'`);
+      if (final === withBundles) throw new Error('worker version not found');
+      writeFileSync(sw, final);
     },
   };
 }

@@ -80,6 +80,8 @@ async def open_page(b, width=1280, seed=None):
     host = BASE.rstrip('/')
     async def route(r):
         u = r.request.url
+        if u == BASE + 'config.js':
+            return await r.fulfill(body='window.YALLA_CONFIG={supabaseUrl:"https://fixture.invalid",supabaseAnonKey:"fixture-key"}', content_type='application/javascript')
         if u.startswith('https://esm.sh/@supabase/supabase-js'):
             return await r.fulfill(body=FAKE, content_type='application/javascript', headers={'access-control-allow-origin': '*'})
         if u.startswith('https://unpkg.com/leaflet'):

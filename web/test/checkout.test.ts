@@ -21,7 +21,7 @@ const SOME = {
 let a: App;
 async function openCheckout(freeTimes: ((pid: string) => Promise<unknown>) | undefined, lang = 'en') {
   a = await boot({ lang });
-  (window as any).YC = freeTimes ? { enabled: false, freeTimes, saveBooking: () => {} } : undefined;
+  (window as any).YC = freeTimes ? { enabled: true, freeTimes, saveBooking: async () => ({ ok: true, id: 'server-booking', status: 'confirmed', total: 1500, code: '8001' }) } : undefined;
   a.api.setGuides([GUIDE]);
   a.api.go('guide', { id: 'real1' });
   await settle();
@@ -89,7 +89,28 @@ describe('guide checkout', () => {
     (document.querySelector('input[name="c-sl"][value="s2"]') as HTMLInputElement).checked = true;
     pay()!.click(); await settle();
     const b = a.api.state().bookings[0];
-    expect(b).toMatchObject({ kind: 'guide', pid: 'real1', slotId: 's2', serviceId: 'sv2', total: 1500, title: 'Half day', when: '2030-01-10T09:00:00.000Z' });
+    expect(b).toMatchObject({ kind: 'guide', cloudId: 'server-booking', status: 'confirmed', code: '8001', pid: 'real1', slotId: 's2', serviceId: 'sv2', total: 1500, title: 'Half day', when: '2030-01-10T09:00:00.000Z' });
+  });
+
+  test('no confirmation before acknowledgment; an ambiguous response can retry the same ref', async () => {
+    await openCheckout(async () => SOME);
+    const refs: string[] = [];
+    const YC = (window as any).YC;
+    let resolve!: (result: unknown) => void;
+    YC.saveBooking = (booking: { id: string }) => { refs.push(booking.id); return new Promise(r => { resolve = r; }); };
+    (document.querySelector('input[name="c-sl"][value="s1"]') as HTMLInputElement).checked = true;
+    const submit = pay()!;
+    submit.click(); submit.click(); await settle();
+    expect(refs).toHaveLength(1);
+    expect(a.api.state().bookings[0]).toMatchObject({ status: 'sending', code: '' });
+    expect(a.html()).not.toContain(a.api.t('bookingReceived'));
+    resolve({ ok: false, code: 'unknown' }); await settle();
+    expect(a.html()).toContain(a.api.t('bookingPendingD'));
+    (document.querySelector('[data-act="retryBooking"]') as HTMLElement).click(); await settle();
+    expect(refs).toEqual([refs[0], refs[0]]);
+    resolve({ ok: true, id: 'book-real', status: 'confirmed', code: '7819', total: 950 }); await settle();
+    expect(a.api.state().bookings[0]).toMatchObject({ cloudId: 'book-real', total: 950, code: '7819' });
+    expect(a.html()).toContain(a.api.t('bookingReceived'));
   });
 
   test('times are shown in Egypt time (UTC+2 in January), Arabic service names in Arabic', async () => {

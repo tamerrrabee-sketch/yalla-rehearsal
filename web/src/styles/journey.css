@@ -1,0 +1,37 @@
+/* Journey hierarchy: photograph, top tasks, then optional detail. Logical spacing supports RTL. */
+.home-story .h14 {
+  border: 1px solid rgba(202, 164, 93, .28);
+  box-shadow: 0 18px 38px -28px #1e2420;
+}
+.home-story .h14h { margin-block: 0; }
+.home-story .h8cr { font-size: .72rem; }
+.home-shortcuts { margin-block: clamp(20px, 3vw, 36px) 16px; }
+.home-shortcuts .sec-title { margin-block: 0 10px; }
+.home-quick-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.home-quick {
+  display: flex; align-items: center; gap: 12px; min-height: 80px; padding: 13px 14px;
+  text-align: start; border: 1px solid var(--line); border-radius: 16px; background: var(--surface, var(--sand)); color: var(--ink);
+}
+.home-quick:hover { border-color: var(--teal); }
+.home-quick-icon {
+  flex: 0 0 42px; height: 42px; display: grid; place-items: center;
+  color: #0b5e59; background: #e6f3ef; border-radius: 13px;
+}
+.home-quick small { margin-block-start: 4px; display: block; color: var(--muted); line-height: 1.35; }
+.travel-disclosure { border: 1px solid var(--line); border-radius: 16px; background: var(--surface, var(--sand)); margin-block: 12px; }
+.travel-disclosure > summary { cursor: pointer; padding: 15px 16px; font-weight: 700; min-height: 48px; }
+.disclosure-content { display: block; min-width: 0; padding: 0 12px 12px; }
+.booking-outcome { display: grid; gap: 12px; justify-items: center; text-align: center; padding: 24px 16px; }
+.booking-outcome h2, .booking-outcome p { margin: 0; }
+.booking-seal { display: grid; place-items: center; width: 58px; height: 58px; color: #0b5e59; background: #e6f3ef; border-radius: 18px; }
+.booking-code { padding: 12px; border: 1px dashed var(--line); border-radius: 14px; width: min(100%, 320px); }
+.booking-list-card { display: grid; gap: 10px; }
+.sos-call-grid { display: grid; gap: 8px; }
+.sos-call-grid a.sos-call { display: flex; align-items: center; justify-content: center; gap: .5rem; text-decoration: none; background: var(--sos); color: #fff; }
+#sos-dialog [aria-disabled="true"] { opacity: .7; cursor: default; }
+.home-quick:focus-visible, .travel-disclosure > summary:focus-visible, .sos-call:focus-visible { outline: 3px solid var(--teal); outline-offset: 3px; }
+@media (max-width: 660px) {
+  .home-quick-grid { grid-template-columns: 1fr; gap: 8px; }
+  .home-quick { min-height: 62px; padding-block: 8px; }
+}
+@media (prefers-reduced-motion: reduce) { .home-story .h14 *, .home-quick { animation: none !important; transition: none !important; } }

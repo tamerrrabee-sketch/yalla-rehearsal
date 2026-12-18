@@ -205,9 +205,11 @@ async function sendApplication(e) {
   const a = { name: v('ap-n'), phone: v('ap-p'), kind: v('ap-k'), city: v('ap-c') || null, languages: v('ap-l') || null, licence_no: v('ap-x') || null, language: L, user_id: UID };
   const bad = checkApplication(a); if (bad) { msg.textContent = t(bad); return; }
   const btn = e.submitter || document.querySelector('#appf [type=submit]'); btn.disabled = true;
-  const { error } = await sb.from('provider_applications').insert(a);
-  btn.disabled = false;
-  if (error) { msg.textContent = t('e_app_generic'); return; }
+  try {
+    const { error } = await sb.from('provider_applications').insert(a);
+    if (error) { msg.textContent = t('e_app_generic'); return; }
+  } catch (_) { msg.textContent = t('e_app_generic'); return; }
+  finally { btn.disabled = false; }
   toast(t('appSent')); await loadDocs(); renderApplicant();
 }
 

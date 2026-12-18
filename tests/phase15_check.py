@@ -25,6 +25,7 @@ async def main():
             check(tone.lower() == '#ff8a66', f'{motion}: safety tiles are coral ({tone})')
             await pg.evaluate("YallaApp.go('help',{})"); await pg.wait_for_timeout(1100)
             check(await pg.evaluate("document.querySelector('.in8bar svg[data-i=bell]').innerHTML.length>20"), f'{motion}: inbox bell icon drawn')
+            await pg.locator('.ask8bar').first.scroll_into_view_if_needed(); await pg.wait_for_timeout(200)  # Help now opens with emergency numbers, so this bar starts below the fold
             box = await pg.locator('.ask8bar').first.bounding_box()
             await pg.mouse.move(box['x'] + 30, box['y'] + 20); await pg.mouse.down()
             rip = await pg.evaluate("!!document.querySelector('.rip')")

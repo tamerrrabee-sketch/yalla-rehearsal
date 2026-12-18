@@ -4,7 +4,11 @@ name: Test app
 on:
   push:
     branches: [main, 'phase-*']
+  pull_request:
+    branches: [main]
   workflow_dispatch:
+permissions:
+  contents: read
 
 jobs:
   vite:
@@ -32,11 +36,13 @@ jobs:
         run: pip install playwright && python -m playwright install --with-deps chromium
       - name: Smoke test, golden render and lazy screens on the Vite build
         run: |
+          printf 'window.YALLA_CONFIG={};\n' > web/dist/config.js
           (cd web/dist && python -m http.server 8765 &)
           sleep 1
           python tests/smoke.py
           python tests/golden/snapshot.py check
           python tests/lazy_check.py
+          python tests/journey_check.py
           python tests/provider_check.py
           python tests/admin_check.py
           python tests/phase10_check.py
@@ -62,4 +68,4 @@ jobs:
         with:
           k6-version: '1.4.2'
       - name: Load test script checks (mock only)
-        run: tests/load/dry_run.sh
+        run: bash tests/load/dry_run.sh

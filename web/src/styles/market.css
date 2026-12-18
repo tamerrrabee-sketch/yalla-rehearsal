@@ -28,3 +28,9 @@ html.dark .tag.tip-approved{background:#123A3D;color:#CFEDEA}
 .lp-big{font-size:32px;font-weight:700;line-height:1.1;color:var(--teal-d)}
 .lp-pts{font-variant-numeric:tabular-nums;white-space:nowrap}
 .lp-h{margin:4px 0 0}
+
+/* Modal and marketplace keyboard clarity; colors follow the existing theme tokens. */
+.overlay [role=dialog]:focus{outline:none}
+.overlay button:focus-visible,.story button:focus-visible,.ck-opt:focus-within{outline:3px solid var(--teal);outline-offset:3px}
+.story button:focus-visible{outline-color:#fff}
+@media(prefers-reduced-motion:reduce){.story,.story *{scroll-behavior:auto!important;animation-duration:.01ms!important;transition-duration:.01ms!important}}

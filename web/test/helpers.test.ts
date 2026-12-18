@@ -90,12 +90,10 @@ describe('opening hours (Cairo time)', () => {
 
 describe('bookings', () => {
   const H = 3600 * 1000;
-  test('canCancel: confirmed or accepted, more than 24 h before start', () => {
-    const now = Date.now();
-    expect(a.m.canCancel({ status: 'confirmed', when: new Date(now + 48 * H).toISOString() })).toBe(true);
-    expect(a.m.canCancel({ status: 'accepted', when: new Date(now + 25 * H).toISOString() })).toBe(true);
-    expect(a.m.canCancel({ status: 'confirmed', when: new Date(now + 2 * H).toISOString() })).toBe(false);
-    expect(a.m.canCancel({ status: 'confirmed' })).toBe(true);
+  test('canCancel: only server reservations in confirmed or accepted state', () => {
+    expect(a.m.canCancel({ cloudId: 'c1', status: 'confirmed' })).toBe(true);
+    expect(a.m.canCancel({ cloudId: 'c2', status: 'accepted' })).toBe(true);
+    expect(a.m.canCancel({ status: 'confirmed' })).toBe(false);
   });
   test('canCancel: never for other states', () => {
     const when = new Date(Date.now() + 72 * H).toISOString();
@@ -104,12 +102,12 @@ describe('bookings', () => {
     }
   });
   test('codeOf shows the start code escaped', () => {
-    expect(a.m.codeOf({ code: '<b>1</b>' })).toBe('&lt;b&gt;1&lt;/b&gt;');
+    expect(a.m.codeOf({ cloudId: 'c1', status: 'confirmed', code: '<b>1</b>' })).toBe('&lt;b&gt;1&lt;/b&gt;');
   });
   test('codeOf offers a new code only for a confirmed cloud booking (codes are stored hashed)', () => {
     expect(a.m.codeOf({ cloudId: 'c1', status: 'confirmed', id: 'b1' })).toContain('data-act="renewCode"');
     expect(a.m.codeOf({ cloudId: 'c1', status: 'pending', id: 'b1' })).not.toContain('renewCode');
     expect(a.m.codeOf({ status: 'confirmed', id: 'b1' })).not.toContain('renewCode');
-    expect(a.m.codeOf({ status: 'pending', id: 'b1' })).toContain(a.api.t('codeWait'));
+    expect(a.m.codeOf({ status: 'pending', id: 'b1' })).not.toContain('renewCode');
   });
 });

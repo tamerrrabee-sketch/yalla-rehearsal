@@ -47,7 +47,7 @@ jobs:
             test -e "web/dist/$f" || { echo "missing in build: $f"; exit 1; }
           done
           grep -q "const VERSION = 'yalla-v" web/dist/sw.js
-          grep -Eq "'index-[A-Za-z0-9_-]+\.js'" web/dist/sw.js || { echo "bundle not precached in sw.js"; exit 1; }
+          grep -Eq 'index-[A-Za-z0-9_-]+\.js' web/dist/sw.js || { echo "bundle not precached in sw.js"; exit 1; }
           mkdir -p site
           cp -r web/dist/. site/
           touch site/.nojekyll

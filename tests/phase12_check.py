@@ -38,6 +38,7 @@ async def main():
         for lang, width, theme in [('en', 390, 'light'), ('ar', 390, 'light'), ('en', 1280, 'light'), ('en', 390, 'dark')]:
             tag = f'{lang} {width} {theme}'
             pg, errs, csp = await page(b, lang, width, theme)
+            await pg.locator('[data-home-more] summary').click()
             check(await pg.locator('.dsc12c').count() == 8, f'{tag}: 8 discover cards')
             await pg.evaluate("document.querySelector('.dsc12').scrollIntoView({block:'center'})"); await pg.wait_for_timeout(500)
             check(await pg.evaluate('document.documentElement.scrollWidth <= innerWidth + 1'), f'{tag}: home no horizontal scroll')
@@ -53,10 +54,12 @@ async def main():
                 await axe(pg, f'{sid} {tag}', csp)
                 if len(sys.argv) > 1: await pg.screenshot(path=f'{sys.argv[1]}/story-{sid}-{lang}-{width}-{theme}.png', full_page=True)
             await pg.evaluate("YallaApp.go('home',{})"); await pg.wait_for_timeout(500)
+            await pg.locator('[data-home-more] summary').click()
             await pg.click('.dsc12c[data-id="alex"]'); await pg.wait_for_timeout(700)
             check(await pg.locator('.cd8h, .chero').count() == 1, f'{tag}: city card opens Alexandria')
             # keyboard: cards are focusable buttons with a visible focus style
             await pg.evaluate("YallaApp.go('home',{})"); await pg.wait_for_timeout(500)
+            await pg.locator('[data-home-more] summary').click()
             await pg.focus('.dsc12c[data-id="siwa"]')
             check('3px' in await pg.evaluate("getComputedStyle(document.activeElement).outlineWidth"), f'{tag}: visible focus on card')
             check(not errs, f'{tag}: page errors {errs}')

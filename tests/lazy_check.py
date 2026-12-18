@@ -34,6 +34,7 @@ async def fresh(b, offline_ok=False, gate=None):
             return await r.continue_()
         return await r.abort()
     if not offline_ok: await ctx.route('**/*', route)  # (routing would bypass the service worker under test)
+    await ctx.add_init_script("sessionStorage.setItem('yalla-splash','1');")
     pg = await ctx.new_page()
     errors = []
     pg.on('pageerror', lambda e: errors.append(str(e)))
@@ -45,7 +46,9 @@ async def main():
     problems = []
     if len(names) < 30: problems.append(f'only {len(names)} lazy screens found')
     async with async_playwright() as p:
-        b = await p.chromium.launch()
+        chrome = pathlib.Path('/usr/bin/google-chrome')
+        kwargs = {'executable_path': str(chrome), 'args': ['--no-sandbox']} if chrome.exists() and not os.environ.get('CI') else {}
+        b = await p.chromium.launch(**kwargs)
         # 1. slow chunk
         gate = asyncio.Event()
         ctx, pg, errors = await fresh(b, gate=gate)
@@ -54,9 +57,9 @@ async def main():
         html = await pg.inner_html('#app')
         if 'aria-busy="true"' not in html or await pg.evaluate("YallaApp.t('loading')") not in html: problems.append('no Loading shell while chunk is slow')
         await pg.evaluate(AXE)  # (an injected inline <script> would be refused by the CSP)
-        res = await pg.evaluate("axe.run(document,{runOnly:['wcag2a','wcag2aa','wcag21a','wcag21aa','best-practice']}).then(r=>r.violations.map(v=>v.id))")
+        res = await pg.evaluate("axe.run(document,{runOnly:['wcag2a','wcag2aa','wcag21a','wcag21aa','best-practice']}).then(r=>r.violations.map(v=>[v.id,v.nodes.map(n=>n.target)]))")
         if res: problems.append(f'axe on Loading shell: {res}')
-        gate.set(); await pg.wait_for_timeout(500)
+        gate.set(); await pg.locator('#bg-ask').wait_for(timeout=5000)
         if 'bg-ask' not in await pg.inner_html('#app'): problems.append('screen did not render after its chunk arrived')
         await pg.evaluate("YallaApp.go('home')"); await pg.evaluate("YallaApp.go('bargain')")
         if 'bg-ask' not in await pg.inner_html('#app'): problems.append('second visit not instant')
@@ -65,21 +68,26 @@ async def main():
         # 2. offline after one visit
         ctx, pg, errors = await fresh(b, offline_ok=True)
         await pg.goto(BASE, wait_until='domcontentloaded')
-        await pg.evaluate("navigator.serviceWorker.register('sw.js').then(()=>navigator.serviceWorker.ready).then(()=>1)")  # the app registers it on https only; await pg.wait_for_timeout(2500)
+        await pg.evaluate("navigator.serviceWorker.register('sw.js').then(()=>navigator.serviceWorker.ready).then(()=>1)")
+        await pg.wait_for_function('() => !!navigator.serviceWorker.controller')
         await ctx.set_offline(True)
-        await pg.reload(wait_until='domcontentloaded'); await pg.wait_for_timeout(800)
+        await pg.reload(wait_until='domcontentloaded')
+        await pg.wait_for_function('() => !!window.YallaApp')
         args = {}
         for v in VIEWS:
             n, a = (v if isinstance(v, list) else [v, {}]); args.setdefault(n, a)
         bad = []
         for n in [n for n in names if n in args]:
             # open each screen before the idle prefetch could matter: the chunk must come from the SW cache
-            await pg.evaluate(f"YallaApp.go({json.dumps(n)},{json.dumps(args[n])})"); await pg.wait_for_timeout(150)
-            if 'aria-busy="true"' in await pg.inner_html('#app'): bad.append(n)
+            await pg.evaluate(f"YallaApp.go({json.dumps(n)},{json.dumps(args[n])})")
+            try:
+                await pg.locator('main[aria-busy="true"]').wait_for(state='detached', timeout=3500)
+            except Exception:
+                bad.append(n)
         if bad: problems.append(f'offline, still Loading: {bad}')
         opened = len([n for n in names if n in args])
         # screens that need booking state (checkout, confirmed) are not opened directly: check every chunk is cached
-        chunks = sorted(set(re.findall(r"'([\w-]+-[\w-]{8}\.js)'", (ROOT / 'web' / 'dist' / 'sw.js').read_text())))
+        chunks = sorted(set(re.findall(r'"([\w-]+-[\w-]{8}\.js)"', (ROOT / 'web' / 'dist' / 'sw.js').read_text())))
         missing = await pg.evaluate("names=>Promise.all(names.map(n=>caches.match(n).then(r=>r?null:n))).then(a=>a.filter(Boolean))", chunks)
         if len(chunks) < len(names): problems.append(f'sw.js lists {len(chunks)} chunks for {len(names)} lazy screens')
         if missing: problems.append(f'not in offline cache: {missing}')

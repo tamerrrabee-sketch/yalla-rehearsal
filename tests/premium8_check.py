@@ -42,6 +42,7 @@ async def main():
         ctx = await b.new_context(viewport={'width': 1366, 'height': 900}); pg = await ctx.new_page(); errs = []; pg.on('pageerror', lambda e: errs.append(str(e)))
         await pg.add_init_script(STATE % ('en', 'light'))
         await pg.goto(BASE, wait_until='load'); await pg.wait_for_timeout(1200)
+        await pg.locator('[data-home-more] summary').click()
         await pg.click('.th8t[data-id=history]'); await pg.wait_for_timeout(900)
         st = await pg.evaluate("[document.body.dataset.view, document.querySelectorAll('.pgrid .pcard, .pgrid > *').length, !!document.querySelector('.ex8th')]")
         check(st[0] == 'explore' and st[1] == 12 and st[2], f'theme Historical sites shows its 12 real places {st}')
