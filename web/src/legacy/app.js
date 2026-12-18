@@ -48,7 +48,10 @@ const app=document.getElementById('app');
 // ---------------- storage ----------------
 const KEY='yalla-demo-v1';
 function load(){try{return JSON.parse(localStorage.getItem(KEY))||null}catch(e){return null}}
-function save(){if(!app.isConnected)return;try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){}}
+/* H4: saving to the phone can fail (storage full or blocked). Say so and keep the data in memory for a retry. */
+function save(){if(!app.isConnected)return true;try{localStorage.setItem(KEY,JSON.stringify(S));if(window.__saveErr){window.__saveErr=0;saveBanner()}return true}catch(e){window.__saveErr=1;saveBanner();return false}}
+function saveBanner(){let b=document.getElementById('save9');if(!window.__saveErr){if(b)b.remove();return}if(!b){b=document.createElement('div');b.id='save9';b.setAttribute('role','alert');document.body.appendChild(b)}
+ b.innerHTML=`<span>${t('tr9SaveFail')}</span><button class="btn sm" data-act="xSaveRetry">${t('retry')}</button>`}
 const defaultItin=[[{id:'pyramids',time:'08:00'},{id:'gem',time:'13:00'},{id:'khan',time:'19:00'}],[{id:'coptic',time:'09:30'},{id:'tahrir',time:'12:30'},{id:'felucca',time:'17:30'}],[]];
 const defaults={lang:'en',onboarded:false,profile:{name:'',nationality:'DE',purpose:'ancient',who:'solo',budget:'mid',access:false,arrive:'',days:3,interests:['history','food']},currency:'EUR',itin:defaultItin,bookings:[],reports:[],visa:{},depart:{},care:{step:0,hospital:null}};
 const stored=load();
@@ -605,7 +608,7 @@ document.addEventListener('click',e=>{const el=e.target.closest('[data-act]');if
  case 'xSendPlan':{const txt=t('shareHead')+'\n'+S.itin.map((day,i)=>t('day',{n:i+1})+': '+day.map(x=>x.time+' '+L(PLACES[x.id])).join(' → ')).join('\n')+(S.profile.hotel?'\n'+t('ecHotel')+': '+S.profile.hotel:'');const p=emc();if(p)openOut('https://wa.me/'+p+'?text='+encodeURIComponent(txt));else if(navigator.share)navigator.share({title:'Yalla',text:txt}).catch(()=>{});else{toast(t('srNeedContact'));go('settings')}break}
  case 'xCsv':{const rows=[['day','amount_egp','note','time']].concat((S.spend||[]).map(x=>[x.d+1,x.a,'"'+String(x.n||'').replace(/"/g,'""')+'"',new Date(x.at||0).toISOString()]));dlFile('yalla-spending.csv','text/csv','\ufeff'+rows.map(r=>r.join(',')).join('\n'));break}
  case 'xTripIcs':tripIcs();break;
- case 'xDup':{const i=+d.d;if(S.itin.length>=30)break;S.itin.splice(i+1,0,JSON.parse(JSON.stringify(S.itin[i]||[])));save();view.p.day=i+1;render();break}
+ case 'xDup':{const i=+d.d;if(S.itin.length>=30)break;S.itin.splice(i+1,0,JSON.parse(JSON.stringify(S.itin[i]||[])));shiftMeta(i+1,1);if(S.dayNames[i])S.dayNames[i+1]=S.dayNames[i];save();view.p.day=i+1;render();break}
  case 'xClear':{const i=+d.d;if(view.p.clr!==i){view.p.clr=i;render();break}S.itin[i]=[];view.p.clr=null;save();render();break}
  case 'xFav':{const k=d.id,i=S.favs.indexOf(k);i<0?S.favs.push(k):S.favs.splice(i,1);save();render();break}
  case 'xSharePlace':{const p=PLACES[d.id];if(!p)break;const txt=L(p)+' – '+L(p.desc)+(COORDS[d.id]?'\nhttps://maps.google.com/?q='+COORDS[d.id].join(','):'');if(navigator.share)navigator.share({title:L(p),text:txt,url:location.href.split(/[?#]/)[0]+'?go=place&id='+d.id}).catch(()=>{});else if(navigator.clipboard)navigator.clipboard.writeText(txt).then(()=>toast(t('copied')));break}
@@ -637,7 +640,7 @@ document.addEventListener('keydown',e=>{if(e.ctrlKey||e.metaKey||e.altKey)return
  if(e.key==='t'||e.key==='T')go('tools');else if(e.key==='s'||e.key==='S')go('settings');else if(e.key==='/'){e.preventDefault();go('search');setTimeout(()=>{const i=document.getElementById('srch-q');if(i)i.focus()},50)}});
 
 // ---------------- v6: 100 more features ----------------
-['trips','packCustom','todoCustom','pins','phFav','recentTools'].forEach(k=>{if(!Array.isArray(S[k]))S[k]=[]});
+['trips','tripsBin','packCustom','todoCustom','pins','phFav','recentTools'].forEach(k=>{if(!Array.isArray(S[k]))S[k]=[]});
 // H2: a report left 'pending' by a closed app is uncertain; older reports never had a state (sent in the background).
 (Array.isArray(S.reports)?S.reports:(S.reports=[])).forEach(r=>{if(!r||typeof r!=='object')return;if(r.state==='pending'){r.state='failed';r.code='unknown'}else if(!r.state){r.state=r.synced?'received':'failed';r.code=r.synced?null:'legacy'}});['visitedAt','prate','dayNames','cityStamps'].forEach(k=>{if(!S[k]||typeof S[k]!=='object')S[k]={}});
 const appendMain=(h,x)=>{const i=h.lastIndexOf('</main>');return i<0?h+x:h.slice(0,i)+x+h.slice(i)};
@@ -687,7 +690,7 @@ setInterval(rem9Tick,60000);setTimeout(rem9Tick,4000);
 function tripClosed(d,a){if(!PLACES[a.id]||!/^\d\d:\d\d$/.test(a.time||''))return '';const m=String(PLACES[a.id].hours||'').match(/(\d\d):(\d\d)\D+(\d\d):(\d\d)/);if(!m)return '';const c=+a.time.slice(0,2)*60+ +a.time.slice(3),o=+m[1]*60+ +m[2],e=+m[3]*60+ +m[4];const open=e>o?(c>=o&&c<e):(c>=o||c<e);return open?'':` · <b style="color:#B91C1C">${t('closedAt')}</b>`}
 function freeGaps(items){const out=[];const s=items.filter(x=>/^\d\d:\d\d$/.test(x.time)).slice().sort((a,b)=>a.time.localeCompare(b.time));for(let i=1;i<s.length;i++){const a=+s[i-1].time.slice(0,2)*60+ +s[i-1].time.slice(3)+120,b=+s[i].time.slice(0,2)*60+ +s[i].time.slice(3);if(b-a>=180){const from=s[i-1].id,used=new Set(S.itin.flat().map(x=>x.id));const near=SIGHTS().filter(k=>!used.has(k)).sort((x,y)=>kmBetween(from,x)-kmBetween(from,y))[0];out.push({a:String(Math.floor(a/60)).padStart(2,'0')+':'+String(a%60).padStart(2,'0'),b:s[i].time,near})}}return out}
 function tripExtras(d){const items=S.itin[d]||[],fees=items.reduce((a,x)=>a+((PLACES[x.id]||{}).entry||0),0),km=dayKmOf(items),dt=tripDate(d),f=dt&&LIVE.fc&&LIVE.fc[dt];
- return `<div class="row wrap" style="gap:6px;margin-top:10px">${LIVE.undo?`<button class="pill" data-act="xUndo">↶ ${t('undo')}</button>`:''}<button class="pill" data-act="go" data-v="daymap">${ic('map','currentColor',14)} ${t('dayMap')}</button><button class="pill" data-act="xShareLink">${ic('share','currentColor',14)} ${t('shareLink')}</button><button class="pill" data-act="go" data-v="planqr">QR</button><button class="pill" data-act="go" data-v="trips">${t('tripsT')}</button></div>
+ return `<div class="row wrap" style="gap:6px;margin-top:10px">${LIVE.undo?`<button class="pill" data-act="xUndo">↶ ${t('undo')}</button>`:''}${LIVE.undoDoc?`<button class="pill" data-act="xUndoDoc">↶ ${t('tr9UndoSwitch')}</button>`:''}<button class="pill" data-act="go" data-v="daymap">${ic('map','currentColor',14)} ${t('dayMap')}</button><button class="pill" data-act="xShareLink">${ic('share','currentColor',14)} ${t('shareLink')}</button><button class="pill" data-act="go" data-v="planqr">QR</button><button class="pill" data-act="go" data-v="trips">${t('tripsT')}</button></div>
  <input id="day-name" data-d="${d}" maxlength="40" placeholder="${t('dayName')}" value="${esc(S.dayNames[d]||'')}" style="margin-top:10px;height:40px">
  <div class="row wrap small muted" style="gap:14px;margin-top:8px"><span>${t('tripStops',{n:items.length})}</span>${fees?`<span>${t('dayFees')}: <b class="ltr">${egp(fees)}</b></span>`:''}${km?`<span>${t('dayKm')}: <b class="ltr">${km.toFixed(1)} km</b></span>`:''}<span>${t('tripTotals')}: <b class="ltr">${egp(fullTripFees())}</b></span></div><p class="est8">${src8('est',esc(t('est8T')))}<span>${t('est8D')}</span></p>${rem9Card()}
  ${f&&f[0]>=35?`<div class="warn" style="margin-top:8px">${t('hotDay')}</div>`:''}${freeGaps(items).map(g=>`<div class="info" style="margin-top:8px">${t('freeTime',{a:'<span class="ltr">'+g.a+'</span>',b:'<span class="ltr">'+g.b+'</span>'})}${g.near?` · <a href="#" data-act="place" data-id="${g.near}">${t('freeTry',{p:L(PLACES[g.near])})}</a>`:''}</div>`).join('')}`}
@@ -697,6 +700,13 @@ function drawDayMap(){const el=document.getElementById('dmap'),LF=window.L;if(!e
 const planCode=()=>S.itin.map(day=>day.filter(x=>PLACES[x.id]).map(x=>x.id+'@'+String(x.time||'').replace(':','')).join(',')).join(';');
 /* H7: a share link must open on other phones, so it always uses a real HTTPS address: YALLA_CONFIG.shareOrigin if set
    (a staging test sets its own), else this page when it is served over https, else the public site. */
+/* H4: a trip is its itinerary + day names + journal notes; they are saved, opened and moved together. */
+const TRIPS_MAX=50;
+const tripDoc=()=>({itin:JSON.parse(JSON.stringify(S.itin)),dayNames:{...(S.dayNames||{})},journal:{...(S.journal||{})}});
+function loadDoc(x){S.itin=JSON.parse(JSON.stringify(x.itin&&x.itin.length?x.itin:[[]]));S.dayNames={...(x.dayNames||{})};S.journal={...(x.journal||{})}}
+const sameDoc=(a,b)=>JSON.stringify([a.itin,a.dayNames||{},a.journal||{}])===JSON.stringify([b.itin,b.dayNames||{},b.journal||{}]);
+function keepActive(label){const cur=tripDoc();if(!cur.itin.some(d=>d.length)&&!Object.values(cur.journal).some(Boolean))return null;if(S.trips.some(x=>sameDoc(x,cur)))return null;if(S.trips.length>=TRIPS_MAX)return 'full';S.trips.unshift({name:label,...cur,at:Date.now(),auto:1});return 'kept'}
+function shiftMeta(from,by){['dayNames','journal'].forEach(k=>{const o=S[k]||{},n={};Object.keys(o).forEach(i=>{const j=+i;n[j>=from?j+by:j]=o[i]});S[k]=n})}
 /* H2: a report reference that will not collide with another visitor's (case_no is unique in the database). */
 function reportRef(){const a='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';const v=new Uint8Array(8);(crypto.getRandomValues?crypto.getRandomValues(v):v.forEach((_,i)=>v[i]=Math.random()*256));let s='';v.forEach(x=>s+=a[x%a.length]);return 'TM-'+s.slice(0,4)+'-'+s.slice(4)}
 const SHARE_DEFAULT='https://tamerrrabee-sketch.github.io/yalla-app/';
@@ -707,9 +717,13 @@ function parsePlan(c){try{const days=decodeURIComponent(c).split(';').slice(0,30
 // Phase 16: personal "fill my passport" link (#fill-passport or #fill-passport=<name>): opens City stamps with a
 // confirmation; nothing changes until the visitor taps Fill. Everything stays on this phone.
 if(location.hash.startsWith('#fill-passport')){const q=new URLSearchParams(location.hash.slice(1).replace(/^fill-passport=?/,'n=')),nm=(q.get('n')||'').replace(/[<>]/g,'').slice(0,40),pick=(v,ok)=>ok.includes(v)?v:undefined,pr={nationality:/^[A-Z]{2}$/.test(q.get('nat')||'')?q.get('nat'):undefined,purpose:pick(q.get('pur'),['ancient','sea','medical','study','business','family']),who:pick(q.get('who'),['solo','couple','family','group']),budget:pick(q.get('bud'),['low','mid','high']),interests:q.get('int')?q.get('int').split(',').filter(x=>['history','food','markets','nile','nature','shopping'].includes(x)):undefined,days:+q.get('days')>=1&&+q.get('days')<=60?+q.get('days'):undefined,arrive:/^\d{4}-\d{2}-\d{2}$/.test(q.get('arr')||'')?q.get('arr'):undefined,access:q.has('acc')?q.get('acc')==='1':undefined};Object.keys(pr).forEach(k=>pr[k]===undefined&&delete pr[k]);history.replaceState(null,'',location.pathname+location.search);S.onboarded=true;stack=[{name:'home',p:{}}];view={name:'citypass',p:{fill:1,fillName:nm,fillProfile:pr}}}
-if(location.hash.startsWith('#plan=')){LIVE.shared=parsePlan(location.hash.slice(6));history.replaceState(null,'',location.pathname+location.search)}
+/* H4: a shared plan link opens a visible preview (fresh tab or the tab already open). Nothing changes until the visitor chooses. */
+function takePlanHash(atStart){if(!location.hash.startsWith('#plan='))return false;const p=parsePlan(location.hash.slice(6));history.replaceState(null,'',location.pathname+location.search);
+ if(!p){if(!atStart)toast(t('tr9BadLink'));return false}LIVE.shared=p;if(!S.onboarded)return true;if(atStart){stack=[{name:'home',p:{}}];view={name:'importplan',p:{}}}else go('importplan',{});return true}
+if(typeof window!=='undefined')window.addEventListener('hashchange',()=>{if(takePlanHash(false))render()});
 V.planqr=__lazyView('planqr',()=>import('../views/planqr.js').then(m=>m.install_planqr_1()));
 V.trips=__lazyView('trips',()=>import('../views/trips.js').then(m=>m.install_trips_1()));
+V.importplan=__lazyView('importplan',()=>import('../views/importplan.js').then(m=>m.install_importplan_1()));
 
 // places
 function placeMore(k){const p=PLACES[k],c=COORDS[k],r=S.prate[k]||0;let h=`<div class="card stack" style="gap:8px"><div class="row between"><span class="b small">${t('myRating')}</span><span class="stars">${[1,2,3,4,5].map(n=>`<button class="${n<=r?'on':''}" data-act="xRate" data-id="${k}" data-n="${n}" aria-label="${n}">★</button>`).join('')}</span></div>${p.entry&&conv(p.entry)?`<div class="row between small"><span>${t('entry')}</span><b class="ltr">${conv(p.entry)}</b></div>`:''}${p.access?`<span class="tag">${ic('access','currentColor',14)} ${t('sfBadge')}</span>`:''}</div>`;
@@ -801,11 +815,21 @@ document.addEventListener('click',e=>{const el=e.target.closest('[data-act]');if
  case 'xShareLink':{if(!planCode().replace(/[;,]/g,'')){toast(t('qr9Empty'));break}const u=planLink();
  const copy=()=>navigator.clipboard&&navigator.clipboard.writeText?navigator.clipboard.writeText(u).then(()=>toast(t('linkCopied')),()=>toast(t('qr9CopyFail'))):toast(t('qr9CopyFail'));
  if(d.mode!=='copy'&&navigator.share)navigator.share({title:'Yalla',text:t('shareHead'),url:u}).catch(e=>{if(!e||e.name!=='AbortError')copy()});else copy();break}
- case 'xUseShared':if(LIVE.shared){S.itin=LIVE.shared;LIVE.shared=null;save();stack=[];view={name:'trip',p:{}};render()}break;
- case 'xDropShared':LIVE.shared=null;render();break;
- case 'xTripSave':{const n=((document.getElementById('trip-name')||{}).value||'').trim().slice(0,40)||t('tripsT')+' '+(S.trips.length+1);S.trips.unshift({name:n,itin:JSON.parse(JSON.stringify(S.itin)),at:Date.now()});S.trips=S.trips.slice(0,10);save();toast(t('tripSaved'));render();break}
- case 'xTripOpen':{const x=S.trips[+d.i];if(x){S.itin=JSON.parse(JSON.stringify(x.itin));save();stack=[];view={name:'trip',p:{}};render()}break}
- case 'xTripDel':S.trips.splice(+d.i,1);save();render();break;
+ case 'xUseShared':if(LIVE.shared)go('importplan',{});break;
+ case 'xDropShared':LIVE.shared=null;if(view.name==='importplan'){stack=[];view={name:'home',p:{}}}render();break;
+ case 'xTripSave':{if(S.trips.length>=TRIPS_MAX){toast(t('tr9Full'));break}const n=((document.getElementById('trip-name')||{}).value||'').trim().slice(0,40)||t('tripsT')+' '+(S.trips.length+1);S.trips.unshift({name:n,...tripDoc(),at:Date.now()});save();toast(t('tripSaved'));render();break}
+ case 'xTripOpen':{const x=S.trips[+d.i];if(!x)break;const prev=tripDoc(),k=keepActive(t('tr9Before',{d:dshort(new Date())}));if(k==='full'){toast(t('tr9FullOpen'));break}
+  LIVE.undoDoc={doc:prev,auto:k==='kept'};loadDoc(x);LIVE.undo=null;save();stack=[];view={name:'trip',p:{}};render();if(k==='kept')toast(t('tr9KeptPrev'));break}
+ case 'xTripDel':{const i=+d.i,x=S.trips[i];if(!x)break;S.trips.splice(i,1);S.tripsBin.unshift({...x,deletedAt:Date.now()});save();toast(t('tr9MovedBin'));render();break}
+ case 'xTripRestore':{const i=+d.i,x=S.tripsBin[i];if(!x)break;if(S.trips.length>=TRIPS_MAX){toast(t('tr9Full'));break}S.tripsBin.splice(i,1);delete x.deletedAt;S.trips.unshift(x);save();toast(t('tr9Restored'));render();break}
+ case 'xTripPurge':{const i=+d.i;if(view.p.purge!==i){view.p.purge=i;render();break}S.tripsBin.splice(i,1);view.p.purge=null;save();render();break}
+ case 'xImpNew':{if(!LIVE.shared)break;if(S.trips.length>=TRIPS_MAX){toast(t('tr9Full'));break}S.trips.unshift({name:t('tr9Shared',{d:dshort(new Date())}),itin:LIVE.shared,dayNames:{},journal:{},at:Date.now()});LIVE.shared=null;save();toast(t('tr9ImpSaved'));stack=[{name:'home',p:{}}];view={name:'trips',p:{}};render();break}
+ case 'xImpReplace':{if(!LIVE.shared)break;if(!view.p.confirm&&S.itin.some(x=>x.length)){view.p.confirm=1;render();break}const prev=tripDoc(),k=keepActive(t('tr9BeforeImport',{d:dshort(new Date())}));if(k==='full'){toast(t('tr9FullOpen'));break}
+  LIVE.undoDoc={doc:prev,auto:k==='kept'};loadDoc({itin:LIVE.shared});LIVE.shared=null;LIVE.undo=null;save();stack=[{name:'home',p:{}}];view={name:'trip',p:{}};render();toast(t('tr9Replaced'));break}
+ case 'xUndoDoc':{const u=LIVE.undoDoc;if(!u)break;if(u.auto){const j=S.trips.findIndex(x=>x.auto&&sameDoc(x,u.doc));if(j>=0)S.trips.splice(j,1)}loadDoc(u.doc);LIVE.undoDoc=null;save();toast(t('undone'));render();break}
+ case 'xSaveRetry':toast(save()?t('tr9SaveOk'):t('tr9SaveFail'));break;
+
+
  case 'xRate':S.prate[d.id]=S.prate[d.id]===+d.n?0:+d.n;save();render();break;
  case 'xCopyC':{const c=COORDS[d.id];if(c&&navigator.clipboard)navigator.clipboard.writeText(c.join(', ')).then(()=>toast(t('copied')));break}
  case 'xVisit':if(S.visited.includes(d.id)){S.visitedAt[d.id]=Date.now();cityAuto(d.id)}else delete S.visitedAt[d.id];save();break;
@@ -1101,6 +1125,7 @@ function prBar(f){const lg=v=>Math.log10(Math.max(1,v)),mn=lg(5),mx=lg(2500),a=M
 function tripCountdown(){const P=S.profile;if(!P.arrive)return '';const n=Math.ceil((new Date(P.arrive+'T00:00')-new Date(new Date().toDateString()))/86400000);return n>0?`<span class="hxchip cdn">${ic('plane','currentColor',14)} ${esc(t('bgDays',{n}))}</span>`:''}
 {const _cw=cityWx;cityWx=function(c){const had=!!LIVE.cwx[c];const r=_cw(c);if(!had&&view.name==='place'){const w=setInterval(()=>{if(LIVE.cwx[c]&&LIVE.cwx[c].t!=null){clearInterval(w);if(view.name==='place')render()}},800);setTimeout(()=>clearInterval(w),15000)}return r}}
 window.addEventListener('offline',()=>toast(t('offline')));
+takePlanHash(true);   // H4: after all place data is ready (parsePlan needs PLACES)
 render();
 window.YallaApp={render:()=>render(),save:()=>save(),state:()=>S,toast,t:(k,v)=>t(k,v),go:(n,p)=>go(n,p||{}),
  setGuides(list){if(Array.isArray(list)&&list.length){GUIDES.splice(0,GUIDES.length,...list);if(['guides','home'].includes(view.name))render()}},
@@ -1118,7 +1143,7 @@ document.addEventListener('change',e=>{if(e.target&&/^md-/.test(e.target.id)){S.
 (function(){if(!S.langChosen){const nl=(navigator.language||'en').slice(0,2);if(LANGS[nl]&&nl!==S.lang&&!S.onboarded){S.lang=nl}S.langChosen=true;save()}if(!['en','ar'].includes(S.lang))loadLang(S.lang).then(render).catch(()=>{S.lang='en';render()})})();
 loadTripData();
 window.dispatchEvent(new Event('yalla-app-ready'));
-export { shareOrigin, planCode, CITYPASS, cairoToUtc, dlFile, toast, go, tripIcs9, ask8Bar, safetyHow, src8, ratesInfo, fmtWhen8, CITY_IMG, CITY_KEYS, COORDS, ECAR, FAIR, FOOD, GAR, GG, GUIDES, HOSP, L, LANGS, LIVE, LOCALE, LOGO, LSHORT, NAT, NOTES, NUMS, PHOTOS, PHR, PHRASES, PLACES, PLANS, RATES, RIDES, S, SEARCH_TOOLS, SIGHTS, SIGNS, STAYS, SYM, T3, TM, TZS, UCONV, V, _vBefore, _vBig, _vBudget, _vData, _vDisp, _vPack, _vPlace, _vRam, acctCard, appendMain, badges, bullets, canCancel, cityOf, cityWx, codeOf, conv, daysToRamadan, demoTag, distKm, dshort, eaDigits, egp, embRow, emc, esc, fileSize, fmtWhen, gGuide, goldCard, heroV9, hm, homeExtras, homeExtras2, homeExtras3, homeV9, ic, installCard, isOpen, kmBetween, legChip, loadEmb, loadHijri, loadNearby, loadSun, minWhen, nearRail, nowCard, openBadge, pCard, plRow, placeChips, placeMore, planLink, plansV9, prBar, profHero, prog, qiblaBearing, recentToolsRow, render, save, searchResults, seasonCard, spCta, stLabel, steps, storiesV10, sugRail, sunCard, t, thumbBg, tickerV12, tl, todayCard2, toolsMore, toolsV6, topbar, tripClosed, tripDate, tripExtras, tripHeroV10, tripHijri, trustV9, view, wxIcon };
+export { TRIPS_MAX, shareOrigin, planCode, CITYPASS, cairoToUtc, dlFile, toast, go, tripIcs9, ask8Bar, safetyHow, src8, ratesInfo, fmtWhen8, CITY_IMG, CITY_KEYS, COORDS, ECAR, FAIR, FOOD, GAR, GG, GUIDES, HOSP, L, LANGS, LIVE, LOCALE, LOGO, LSHORT, NAT, NOTES, NUMS, PHOTOS, PHR, PHRASES, PLACES, PLANS, RATES, RIDES, S, SEARCH_TOOLS, SIGHTS, SIGNS, STAYS, SYM, T3, TM, TZS, UCONV, V, _vBefore, _vBig, _vBudget, _vData, _vDisp, _vPack, _vPlace, _vRam, acctCard, appendMain, badges, bullets, canCancel, cityOf, cityWx, codeOf, conv, daysToRamadan, demoTag, distKm, dshort, eaDigits, egp, embRow, emc, esc, fileSize, fmtWhen, gGuide, goldCard, heroV9, hm, homeExtras, homeExtras2, homeExtras3, homeV9, ic, installCard, isOpen, kmBetween, legChip, loadEmb, loadHijri, loadNearby, loadSun, minWhen, nearRail, nowCard, openBadge, pCard, plRow, placeChips, placeMore, planLink, plansV9, prBar, profHero, prog, qiblaBearing, recentToolsRow, render, save, searchResults, seasonCard, spCta, stLabel, steps, storiesV10, sugRail, sunCard, t, thumbBg, tickerV12, tl, todayCard2, toolsMore, toolsV6, topbar, tripClosed, tripDate, tripExtras, tripHeroV10, tripHijri, trustV9, view, wxIcon };
 // Lazy screens (Phase 3 step 6, generated by tools/split_web_views.mjs). __lazyAll is declared before the first stub.
 function __lazyView(name,load){let p=null;const start=()=>p||(p=load().then(()=>{if(view.name===name&&V[name]!==stub)render()},e=>{p=null;throw e}));
  const stub=()=>{start().catch(()=>{});return '<main class="stack" aria-busy="true">'+topbar(t('loading'))+'</main>'};__lazyAll.push(start);return stub}

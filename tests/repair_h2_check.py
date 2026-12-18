@@ -118,4 +118,9 @@ async def main():
     if FAILS:
         print('H2 CHECK FAILED:'); [print(' -', f) for f in FAILS]; sys.exit(1)
     print('H2 checks OK (draft kept on reason change and redraw, offline, failure + same-reference retry, lost answer stored once, pending, other account, refused, not connected, no photo, booking untouched)')
-asyncio.run(main())
+def _run():
+    try: asyncio.run(main())
+    except SystemExit: raise
+    except Exception as e:   # an older build can break a later step; report what failed so far
+        print('CHECK FAILED (stopped early: %s: %s)' % (type(e).__name__, str(e).splitlines()[0][:160])); [print(' -', f) for f in FAILS]; sys.exit(1)
+_run()

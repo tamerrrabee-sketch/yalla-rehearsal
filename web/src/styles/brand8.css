@@ -805,3 +805,9 @@ html.dark .tl9n{color:#E2C182;background:#2A2A22}
 .rp9pend{background:#EEF4F3;color:#10242B}
 .rp9fail{display:flex;flex-direction:column;gap:4px;background:#FFF1EE;color:#7A1A10;border:1px solid rgba(185,28,28,.25)}
 html.dark .rp9pend{background:#1D2A30;color:#FAF8F3}html.dark .rp9fail{background:#3A1E1A;color:#FFD9D2}
+
+/* H4: import preview, save failure banner */
+.imp9days{margin:0;padding-inline-start:20px;display:flex;flex-direction:column;gap:8px}
+.imp9days li span{display:block;font-size:14px;color:#4A5660}html.dark .imp9days li span{color:#C9D4DA}
+#save9{position:fixed;inset-inline:12px;top:12px;z-index:9998;display:flex;align-items:center;gap:10px;padding:12px 14px;border-radius:14px;background:#7A1A10;color:#fff;font-size:14px;box-shadow:0 8px 24px rgba(0,0,0,.25)}
+#save9 span{flex:1}

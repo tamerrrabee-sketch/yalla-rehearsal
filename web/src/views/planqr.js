@@ -19,7 +19,7 @@ export function install_planqr_1() {
       catch (_) { qr = `<p class="warn" role="alert">${t('qr9TooLong')}</p>`; }
     }
     return topbar(t('qrT')) + `<main class="stack qr9m">
-<p class="small">${t('qr9What')}</p>
+<p class="small">${t('qr9What')}</p><p class="xs muted">${t('tr9Template')}</p>
 ${empty ? `<p class="note8" role="note">${ic('guide', 'currentColor', 20)}<span>${t('qr9Empty')}</span></p>`
   : shown ? `${qr}<p class="small muted">${t('qrD')}</p>`
   : `<button class="btn" data-act="xQrShow">${ic('share', '#fff', 16)} ${t('qr9Show')}</button><p class="xs muted">${t('qr9Private')}</p>`}
