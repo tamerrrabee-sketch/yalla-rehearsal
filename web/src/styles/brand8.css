@@ -748,3 +748,46 @@ html.dark body[data-view=tools] main .tsearch .tsbox span{color:#B9C3C9!importan
 html.dark .bkempty .tkt{background:#1D2A30!important;color:#FAF8F3!important}
 html.dark .bkempty .tkt span{color:#E2C182}
 html.dark body[data-view=tools] main .tsearch{background:#16242D!important;background-color:#16242D!important;border-color:rgba(255,255,255,.12)}
+
+/* ===== Travel Tools redesign (review branch) ===== */
+@media(max-width:999px){body[data-view=tools] .pg8{display:none}}
+@media(min-width:1000px){body[data-view=tools] .pg8{min-height:170px}body[data-view=tools] .pg8t{font-size:32px;padding-bottom:30px}}
+.tl9{gap:14px}
+.tl9s{display:flex;align-items:center;gap:10px;background:#fff;border:1px solid rgba(16,36,43,.14);border-radius:16px;padding:0 14px;min-height:52px;color:#5A6670}
+.tl9s:focus-within{border-color:#0E6E6B;box-shadow:0 0 0 3px rgba(14,110,107,.18)}
+.tl9s input{flex:1;border:0;background:transparent;font-size:16px;min-height:48px;padding:0;color:#10242B;box-shadow:none;outline:none}
+html.dark .tl9s{background:#16242D;border-color:rgba(255,255,255,.14);color:#B9C3C9}html.dark .tl9s input{color:#FAF8F3}
+.tl9st{margin:-8px 2px 0;font-size:13px;color:#4A5660;min-height:0}html.dark .tl9st{color:#C9D4DA}.tl9st:empty{display:none}
+.tl9none{padding:16px;border-radius:16px;background:#F3EADB;display:flex;flex-direction:column;gap:10px;align-items:flex-start}
+html.dark .tl9none{background:#1D2A30}
+.tl9top{display:flex;flex-direction:column;gap:14px}
+.tl9on .tl9top,.tl9on .tl9allh,.tl9on .tl9today{display:none}
+.tl9q{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.tl9qb{display:flex;align-items:center;gap:10px;min-height:64px;padding:12px 14px;border-radius:18px;border:1px solid rgba(201,154,67,.45);background:linear-gradient(160deg,#0B4A47,#073F3D);color:#FAF8F3;font-weight:600;font-size:15px;text-align:start;line-height:1.2;cursor:pointer}
+.tl9qb svg{flex:none;color:#E2C182}
+.tl9help{display:flex;align-items:center;gap:10px;min-height:48px;padding:10px 14px;border-radius:14px;border:1px solid rgba(185,28,28,.25);background:#FFF1EE;color:#9F1C12;font-weight:600;font-size:15px;text-align:start;cursor:pointer}
+.tl9help span{flex:1}html.dark .tl9help{background:#3A1E1A;color:#FFC7BD;border-color:rgba(255,160,140,.3)}
+.tl9row{display:flex;flex-direction:column;gap:8px}
+.tl9h{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.tl9h h2{margin:0;font-size:17px;font-weight:700}
+.tl9chips{display:flex;gap:8px;overflow-x:auto;padding-bottom:2px;scrollbar-width:none}
+.tl9c{flex:none;display:inline-flex;align-items:center;gap:8px;min-height:44px;padding:8px 14px;border-radius:999px;border:1px solid rgba(16,36,43,.14);background:#fff;color:#10242B;font-size:14px;font-weight:600;cursor:pointer}
+.tl9c svg{width:18px;height:18px;color:#0E6E6B}html.dark .tl9c{background:#16242D;color:#FAF8F3;border-color:rgba(255,255,255,.14)}
+.tl9cats{display:flex;flex-direction:column;gap:10px}
+.tl9d{border:1px solid rgba(16,36,43,.12);border-radius:18px;background:#fff;overflow:hidden}
+html.dark .tl9d{background:#16242D;border-color:rgba(255,255,255,.12)}
+.tl9d summary{display:flex;align-items:center;gap:10px;min-height:56px;padding:0 16px;font-weight:700;font-size:16px;cursor:pointer;list-style:none}
+.tl9d summary::-webkit-details-marker{display:none}
+.tl9d summary::after{content:'';width:9px;height:9px;border-right:2px solid currentColor;border-bottom:2px solid currentColor;transform:rotate(45deg);margin-inline-start:4px;transition:transform .2s}
+.tl9d[open] summary::after{transform:rotate(-135deg)}
+.tl9d summary span:first-child{flex:1}
+.tl9n{font-size:13px;font-weight:600;color:#6E4F12;background:#F3EADB;border-radius:999px;padding:2px 9px}
+html.dark .tl9n{color:#E2C182;background:#2A2A22}
+.tl9d .tgrid{padding:4px 12px 14px}
+.tl9d .tgrid>button[hidden],.tl9d[hidden],.tl9none[hidden]{display:none}
+@media(prefers-reduced-motion:reduce){.tl9d summary::after{transition:none}}
+@media(min-width:1000px){
+ .tl9q{grid-template-columns:repeat(4,minmax(0,1fr))}
+ .tl9cats{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start}
+ .tl9today{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;align-items:start}
+}

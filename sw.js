@@ -1,5 +1,5 @@
 // Yalla service worker: the app opens instantly and works offline.
-const VERSION = 'yalla-v84';
+const VERSION = 'yalla-v85';
 const CACHE_PREFIX = 'yalla-web:' + self.registration.scope + ':';
 const CACHE = CACHE_PREFIX + VERSION;
 const SHELL = ['./', 'index.html', 'config.js', 'js/cloud.js', 'manifest.webmanifest',

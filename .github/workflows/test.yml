@@ -54,6 +54,7 @@ jobs:
           python tests/phase16_check.py
           python tests/premium8_check.py
           python tests/premium8b_check.py
+          python tests/tools9_check.py
 
   load-script:
     # Phase 7 step 4: checks the k6 staging load-test script against a local mock (refuses production; books
