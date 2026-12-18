@@ -1,5 +1,36 @@
-/* Screen "planqr": moved out of legacy/app.js by tools/split_web_views.mjs (Phase 3 step 5). Code unchanged; loaded on first use (lazy, step 6); app.js calls each install function at the statement's original place. */
-import { V, planLink, t, topbar } from '../legacy/app.js';
-export function install_planqr_1(){
-V.planqr=()=>topbar(t('qrT'))+`<main class="stack" style="text-align:center"><img alt="QR" width="260" height="260" style="margin:10px auto;border-radius:12px;background:#fff;padding:10px" src="https://api.qrserver.com/v1/create-qr-code/?size=260x260&margin=0&data=${encodeURIComponent(planLink())}"><div class="small muted">${t('qrD')}</div><button class="btn sec" data-act="xShareLink">${t('shareLink')}</button></main>`;
+/* Screen "planqr" (H7, repair sprint): the QR code is drawn on the phone. Opening this screen sends nothing anywhere;
+   the plan (place ids and times only) goes into the QR or a link only after the visitor taps "Show QR code".
+   Works offline. */
+import qrcode from 'qrcode-generator';
+import { V, ic, planCode, planLink, t, topbar, view } from '../legacy/app.js';
+
+export function qrSvg(text) {
+  const q = qrcode(0, 'M'); q.addData(text, 'Byte'); q.make();   // margin is in px: 16 = the 4-module quiet zone scanners need
+  return q.createSvgTag({ cellSize: 4, margin: 16, scalable: true, alt: { text: t('qr9Alt') } });
+}
+
+export function install_planqr_1() {
+  V.planqr = () => {
+    const empty = !planCode().replace(/[;,]/g, '');
+    const shown = !!view.p.show && !empty;
+    let qr = '';
+    if (shown) {
+      try { qr = `<div class="qr9" role="img" aria-label="${t('qr9Alt')}">${qrSvg(planLink())}</div>`; }
+      catch (_) { qr = `<p class="warn" role="alert">${t('qr9TooLong')}</p>`; }
+    }
+    return topbar(t('qrT')) + `<main class="stack qr9m">
+<p class="small">${t('qr9What')}</p>
+${empty ? `<p class="note8" role="note">${ic('guide', 'currentColor', 20)}<span>${t('qr9Empty')}</span></p>`
+  : shown ? `${qr}<p class="small muted">${t('qrD')}</p>`
+  : `<button class="btn" data-act="xQrShow">${ic('share', '#fff', 16)} ${t('qr9Show')}</button><p class="xs muted">${t('qr9Private')}</p>`}
+${empty ? '' : `<div class="row wrap" style="gap:8px;justify-content:center"><button class="btn sec" data-act="xShareLink">${t('shareLink')}</button><button class="btn sec" data-act="xShareLink" data-mode="copy">${t('qr9Copy')}</button></div>`}
+</main>`;
+  };
+}
+if (typeof document !== 'undefined' && !document.__qr9) {
+  document.__qr9 = 1;
+  document.addEventListener('click', e => {
+    const el = e.target.closest && e.target.closest('[data-act="xQrShow"]'); if (!el) return;
+    view.p.show = 1; window.YallaApp && window.YallaApp.render();
+  });
 }
