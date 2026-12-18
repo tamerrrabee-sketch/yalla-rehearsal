@@ -1,4 +1,5 @@
-"""Travel Tools redesign checks: every tool from v83 is still on the screen (tests/tools9_expected.json, recorded from
+"""Travel Tools redesign checks (+ follow-up regressions: shortcut search in EN/AR, typing kept through a re-render,
+categories open across a language switch): every tool from v83 is still on the screen (tests/tools9_expected.json, recorded from
 v83), the four quick-start shortcuts open their screens, tool-only search finds tools by meaning ("currency", Arabic
 "عملة"), pinned and recent tools show, open categories are remembered, Help and SOS stay visible, offline works,
 no horizontal scroll, axe clean at 390 and 1366 in English and Arabic, light and dark."""
@@ -64,8 +65,60 @@ async def main():
             await open_tools(pg); await pg.click(f'.tl9qb[data-v={v}]'); await pg.wait_for_timeout(1200)
             st = await pg.evaluate("[document.body.dataset.view,(document.querySelector('main')||{}).innerText?.length||0]")
             check(st[0] == v and st[1] > 50, f'offline shortcut {v}: {st}')
-        await ctx.close(); await b.close()
+        await ctx.close()
+
+        # Regression 1: Airport arrival and Getting around are found by search (English and Arabic) and open the right tool
+        for lang, cases in [('en', [('airport arrival', 'arrival'), ('arrival', 'arrival'), ('airport', 'arrival'), ('getting around', 'move'), ('taxi', 'move')]),
+                            ('ar', [('مطار', 'arrival'), ('الوصول', 'arrival'), ('التنقل', 'move'), ('مواصلات', 'move'), ('airport', 'arrival')])]:
+            ctx = await b.new_context(viewport={'width': 390, 'height': 844}); pg = await ctx.new_page()
+            errs = []; pg.on('pageerror', lambda e: errs.append(str(e)))
+            await pg.add_init_script(STATE % (lang, 'light'))
+            await pg.goto(BASE, wait_until='load'); await pg.wait_for_timeout(1500)
+            for q, want in cases:
+                await open_tools(pg); await pg.fill('#tl9-q', q); await pg.wait_for_timeout(250)
+                vis = await pg.evaluate("[...document.querySelectorAll('.tl9qb')].filter(b=>b.offsetParent).map(b=>b.dataset.v)")
+                check(want in vis, f'{lang}: search {q!r} shows {want} (visible shortcuts {vis})')
+                check(await pg.evaluate("document.querySelector('.tl9none').hidden"), f'{lang}: search {q!r} not reported as no result')
+                if want in vis:
+                    await pg.click(f'.tl9qb[data-v={want}]'); await pg.wait_for_timeout(1000)
+                    check(await pg.evaluate("document.body.dataset.view") == want, f'{lang}: result for {q!r} opens {want}')
+            check(not errs, f'{lang} shortcut search: errors {errs}')
+            await ctx.close()
+        # Regression 2: a re-render while typing (what happens when Cairo time/weather/sunrise data arrives) keeps the text, caret and focus
+        ctx = await b.new_context(viewport={'width': 390, 'height': 844}); pg = await ctx.new_page()
+        await pg.add_init_script(STATE % ('en', 'light'))
+        await pg.goto(BASE, wait_until='load'); await pg.wait_for_timeout(1500); await open_tools(pg)
+        await pg.click('#tl9-q'); await pg.keyboard.type('cur')
+        await pg.evaluate("YallaApp.render()"); await pg.wait_for_timeout(50)
+        await pg.keyboard.type('rency'); await pg.wait_for_timeout(250)
+        st = await pg.evaluate("[document.activeElement&&document.activeElement.id, document.getElementById('tl9-q').value, [...document.querySelectorAll('.tl9d .tgrid>button')].filter(b=>!b.hidden&&b.offsetParent).map(b=>b.dataset.v)]")
+        check(st[0] == 'tl9-q' and st[1] == 'currency' and {'cash', 'rates'} <= set(st[2]), f'typing kept through re-render: {st}')
+        await pg.evaluate("(()=>{const i=document.getElementById('tl9-q');i.setSelectionRange(3,3)})()")
+        await pg.evaluate("YallaApp.render()"); await pg.wait_for_timeout(50)
+        st = await pg.evaluate("[document.activeElement&&document.activeElement.id, document.getElementById('tl9-q').selectionStart, document.getElementById('tl9-q').value]")
+        check(st == ['tl9-q', 3, 'currency'], f'caret kept through re-render: {st}')
+        await pg.keyboard.type('X'); await pg.wait_for_timeout(100)
+        check(await pg.evaluate("document.getElementById('tl9-q').value") == 'curXrency', 'typing continues at the caret after re-render')
+        # a re-render while the visitor is NOT in the search box must not steal focus
+        await pg.fill('#tl9-q', ''); await pg.evaluate("document.activeElement.blur()")
+        await pg.evaluate("YallaApp.render()"); await pg.wait_for_timeout(50)
+        check(await pg.evaluate("!(document.activeElement&&document.activeElement.id==='tl9-q')"), 're-render does not grab focus when not typing')
+        await ctx.close()
+        # Regression 3: categories are saved by a stable id, so they stay open after switching English <-> Arabic (and after reload)
+        ctx = await b.new_context(viewport={'width': 390, 'height': 844}); pg = await ctx.new_page()
+        await pg.add_init_script(STATE % ('en', 'light'))
+        await pg.goto(BASE, wait_until='load'); await pg.wait_for_timeout(1500); await open_tools(pg)
+        await pg.click('.tl9d >> nth=2 >> summary'); await pg.wait_for_timeout(300)  # Money, the third category
+        check(await pg.evaluate("JSON.parse(localStorage.getItem('yalla-demo-v1')).tl9Cats") == ['grpMoney'], 'saved by id grpMoney')
+        for lang in ['ar', 'en', 'ar']:
+            await pg.evaluate(f"(()=>{{const s=YallaApp.state();s.lang='{lang}';YallaApp.save();YallaApp.render()}})()"); await pg.wait_for_timeout(600)
+            st = await pg.evaluate("[document.documentElement.lang,[...document.querySelectorAll('.tl9d[open]')].map(d=>d.dataset.cat+':'+d.querySelector('summary span').textContent)]")
+            check(st[0] == lang and len(st[1]) == 1 and st[1][0].startswith('grpMoney:'), f'after switching to {lang}: open {st}')
+        await pg.reload(); await pg.wait_for_timeout(1500); await open_tools(pg)
+        check(await pg.evaluate("[...document.querySelectorAll('.tl9d[open]')].map(d=>d.dataset.cat)") == ['grpMoney'], 'open category kept after reload in Arabic')
+        await ctx.close()
+        await b.close()
     if FAILS:
         print('TRAVEL TOOLS CHECK FAILED:'); [print(' -', f) for f in FAILS]; sys.exit(1)
-    print(f'Travel Tools checks OK ({len(EXPECTED)} tools as in v83, shortcuts, search, pins/recent, remembered categories, Help/SOS, offline, axe 0)')
+    print(f'Travel Tools checks OK ({len(EXPECTED)} tools as in v83, shortcuts, search, pins/recent, remembered categories, Help/SOS, offline, axe 0; regressions: shortcut search EN/AR opens arrival/move, typing+caret+focus kept through re-render, categories open across EN/AR switch)')
 asyncio.run(main())

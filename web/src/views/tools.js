@@ -7,8 +7,8 @@ import { S, SEARCH_TOOLS, V, esc, ic, loadSun, save, sunCard, t, todayCard2, too
 // Extra search words, so a visitor finds a tool by what they want rather than its exact name.
 // English and Arabic words are always searched; the title in the current language is searched too.
 const KW = {
-  arrival: 'airport arrival landing sim esim visa pickup مطار وصول شريحة',
-  move: 'transport taxi uber ride car getting around مواصلات تاكسي توصيلة',
+  arrival: 'airport arrival arrive arriving landing flight sim esim visa pickup مطار المطار وصول الوصول شريحة',
+  move: 'getting around get around transport taxi uber ride car bus metro التنقل تنقل مواصلات المواصلات تاكسي توصيلة',
   metro: 'metro subway underground train transport مترو',
   transit: 'airport flight plane train bus intercity transport طيران قطار أتوبيس',
   cash: 'currency money cash notes coins count عملة فلوس نقود',
@@ -43,15 +43,17 @@ function legacyGroups() {
     + g(t('grpMine'), [['passport', 'flag', 'ppT'], ['journal', 'chat', 'jnT'], ['meds', 'heart', 'mdT']])
     + toolsMore() + toolsV6();
   const box = document.createElement('div'); box.innerHTML = html;
-  const cats = new Map(); let title = '';
+  // Each category gets a stable id (its text key, e.g. grpMoney) so saved open/closed state survives a language change.
+  const idOf = title => ORDER.find(k => t(k) === title) || 'cat-' + norm(title).replace(/[^a-z0-9\u0600-\u06ff]+/g, '-');
+  const cats = new Map(); let id = '', title = '';
   for (const el of box.children) {
-    if (el.classList.contains('sec-title')) { title = el.textContent.replace(/\s*\++\s*$/, '').trim(); continue; }
+    if (el.classList.contains('sec-title')) { title = el.textContent.replace(/\s*\++\s*$/, '').trim(); id = idOf(title); continue; }
     if (!el.classList.contains('tgrid')) continue;
-    if (!cats.has(title)) cats.set(title, []);
-    for (const b of el.querySelectorAll('button')) cats.get(title).push(b);
+    if (!cats.has(id)) cats.set(id, { title, buttons: [] });
+    for (const b of el.querySelectorAll('button')) cats.get(id).buttons.push(b);
   }
-  const rank = title => { const i = ORDER.findIndex(k => t(k) === title); return i < 0 ? 99 : i; };
-  return [...cats.entries()].sort((a, b) => rank(a[0]) - rank(b[0]));
+  const rank = id => { const i = ORDER.indexOf(id); return i < 0 ? 99 : i; };
+  return [...cats.entries()].sort((a, b) => rank(a[0]) - rank(b[0])).map(([id, c]) => [id, c.title, c.buttons]);
 }
 const keyOf = b => (b.dataset.v === 'g' ? 'g:' + (b.dataset.id || '') : b.dataset.v || b.dataset.act || '');
 function tagButton(b) {
@@ -68,27 +70,35 @@ function chip(key, index) {
 
 export function install_tools_1() {
   V.tools = () => {
+    // A re-render can arrive while the visitor is typing (Cairo time, weather and sunrise data load in the background):
+    // keep what they typed, the caret and the keyboard focus.
+    const a = document.activeElement, keep = a && a.id === 'tl9-q' ? [a.value, a.selectionStart, a.selectionEnd] : null;
+    if (keep) view.p.q = keep[0];
     loadSun();
     const cats = legacyGroups(), index = new Map();
-    cats.forEach(([, bs]) => bs.forEach(b => { const k = keyOf(b); if (!index.has(k)) index.set(k, b); }));
-    const open = Array.isArray(S.tl9Open) ? S.tl9Open : [];
-    const total = cats.reduce((n, [, bs]) => n + bs.length, 0);
+    cats.forEach(([, , bs]) => bs.forEach(b => { const k = keyOf(b); if (!index.has(k)) index.set(k, b); }));
+    const open = Array.isArray(S.tl9Cats) ? S.tl9Cats : [];
+    const total = cats.reduce((n, [, , bs]) => n + bs.length, 0);
     const pins = (S.pins || []).map(k => chip(k, index)).filter(Boolean);
     const recent = (S.recentTools || []).slice(0, 4).map(k => chip(k, index)).filter(Boolean);
     const q = String(view.p.q || '');
-    if (q) setTimeout(applyFilter, 0);
+    if (q || keep) Promise.resolve().then(() => {   // runs right after render() puts the new screen in place
+      const i = document.getElementById('tl9-q'); if (!i) return;
+      if (keep) { i.focus({ preventScroll: true }); try { i.setSelectionRange(keep[1], keep[2]); } catch (_) {} }
+      if (i.value) applyFilter();
+    });
     return topbar(t('toolsT')) + `<main class="stack tl9">
 <div class="tl9s" role="search"><label for="tl9-q" class="sr-only">${t('tl9Search')}</label>${ic('search', 'currentColor', 20)}<input id="tl9-q" type="search" autocomplete="off" placeholder="${t('tl9SearchPh')}" value="${esc(q)}" aria-describedby="tl9-st"></div>
 <p id="tl9-st" class="tl9st" role="status" aria-live="polite"></p>
 <div class="tl9none" hidden><p></p><button class="btn sec sm" data-act="go" data-v="search">${t('tl9Places')}</button></div>
 <section class="tl9top" aria-label="${t('tl9Quick')}">
- <div class="tl9q">${QUICK.map(([v, i, k]) => `<button class="tl9qb" data-act="go" data-v="${v}" data-k="${esc(norm(t(k) + ' ' + (KW[v] || '')))}">${ic(i, 'currentColor', 22)}<span>${t(k)}</span></button>`).join('')}</div>
+ <div class="tl9q">${QUICK.map(([v, i, k]) => `<button class="tl9qb" data-act="go" data-v="${v}"${index.has(v) ? '' : ' data-only-here="1"'} data-k="${esc(norm(t(k) + ' ' + (KW[v] || '')))}">${ic(i, 'currentColor', 22)}<span>${t(k)}</span></button>`).join('')}</div>
  <button class="tl9help" data-act="nav" data-v="help">${ic('phone', 'currentColor', 18)}<span>${t('tl9Help')}</span></button>
  <div class="tl9row"><div class="tl9h"><h2>${t('tl9Pinned')}</h2><button class="linkbtn" data-act="go" data-v="pins">${t('tl9PinEdit')}</button></div>${pins.length ? `<div class="tl9chips">${pins.join('')}</div>` : `<p class="small muted">${t('tl9PinHint')}</p>`}</div>
  ${recent.length ? `<div class="tl9row"><div class="tl9h"><h2>${t('tl9Recent')}</h2></div><div class="tl9chips">${recent.join('')}</div></div>` : ''}
 </section>
 <div class="tl9h tl9allh"><h2>${t('tl9All')}</h2><span class="small muted">${t('tl9Count', { n: total })}</span></div>
-<div class="tl9cats">${cats.map(([title, bs], i) => `<details class="tl9d" data-cat="${esc(title)}"${open.includes(title) ? ' open' : ''}><summary><span>${esc(title)}</span><span class="tl9n">${bs.length}</span></summary><div class="tgrid">${bs.map(tagButton).join('')}</div></details>`).join('')}</div>
+<div class="tl9cats">${cats.map(([id, title, bs]) => `<details class="tl9d" data-cat="${esc(id)}"${open.includes(id) ? ' open' : ''}><summary><span>${esc(title)}</span><span class="tl9n">${bs.length}</span></summary><div class="tgrid">${bs.map(tagButton).join('')}</div></details>`).join('')}</div>
 <section class="tl9today" aria-label="${t('tl9Today')}">${todayCard2()}${sunCard()}</section>
 </main>`;
   };
@@ -102,10 +112,12 @@ function applyFilter() {
   const hit = el => words.every(w => (el.dataset.k || '').includes(w));
   let n = 0;
   main.classList.toggle('tl9on', !!q);
+  // Airport arrival and Getting around live only in the quick-start row, so they are searched there.
+  main.querySelectorAll('.tl9qb[data-only-here]').forEach(b => { const ok = !!q && hit(b); b.classList.toggle('tl9hit', ok); if (ok) n++; });
   main.querySelectorAll('.tl9d').forEach(d => {
     let c = 0;
     d.querySelectorAll('.tgrid>button').forEach(b => { const ok = !q || hit(b); b.hidden = !ok; if (ok) c++; });
-    d.hidden = !!q && !c; if (q && c) d.open = true; if (!q) d.open = (S.tl9Open || []).includes(d.dataset.cat);
+    d.hidden = !!q && !c; if (q && c) d.open = true; if (!q) d.open = (S.tl9Cats || []).includes(d.dataset.cat);
     n += q ? c : 0;
   });
   const st = document.getElementById('tl9-st'), none = main.querySelector('.tl9none');
@@ -120,9 +132,9 @@ if (typeof document !== 'undefined' && !document.__tl9) {
   document.addEventListener('toggle', e => {
     const d = e.target; if (!d || !d.classList || !d.classList.contains('tl9d')) return;
     const main = d.closest('main'); if (main && main.classList.contains('tl9on')) return;
-    const set = new Set(Array.isArray(S.tl9Open) ? S.tl9Open : []);
+    const set = new Set(Array.isArray(S.tl9Cats) ? S.tl9Cats : []);
     d.open ? set.add(d.dataset.cat) : set.delete(d.dataset.cat);
-    S.tl9Open = [...set]; save();
+    S.tl9Cats = [...set]; save();
   }, true);
 
 }
