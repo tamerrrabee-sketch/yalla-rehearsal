@@ -8,6 +8,8 @@ const UID = 'u1';
 const calls = W.__calls || (W.__calls = []);
 const uid = () => 'id-' + Math.random().toString(16).slice(2, 10);
 const ok = data => Promise.resolve({ data, error: null });
+// H5 failure hooks: db.fail[table] / db.failRpc[name] = 'net' (no answer) or 'denied' (expired sign-in / no access)
+const failed = (kind, what) => Promise.resolve({ data: null, error: kind === 'denied' ? { message: 'JWT expired', code: 'PGRST301', status: 401 } : { message: 'Failed to fetch' } });
 
 function query(table) {
   let rows = ({ bookings: db.bookings, provider_services: db.services, availability_slots: db.slots, provider_documents: db.documents }[table] || []).slice();
@@ -24,13 +26,14 @@ function query(table) {
       db.applications.push({ id: uid(), ...row, status: 'new', created_at: new Date().toISOString() });
       return Promise.resolve({ data: null, error: null });
     },
-    then(res, rej) { calls.push(['from', table]); return Promise.resolve({ data: JSON.parse(JSON.stringify(rows)), error: null }).then(res, rej); },
+    then(res, rej) { calls.push(['from', table]); const f = (db.fail || {})[table]; if (f) return failed(f, table).then(res, rej); return Promise.resolve({ data: JSON.parse(JSON.stringify(rows)), error: null }).then(res, rej); },
   };
   return q;
 }
 
 function rpc(name, a) {
   calls.push(['rpc', name, a]);
+  const fr = (db.failRpc || {})[name]; if (fr) return failed(fr, name);
   if (name === 'my_provider') return ok(db.provider ? [db.provider] : []);
   if (name === 'provider_save_service') {
     const en = (a.p_title_en || '').trim();
@@ -112,7 +115,7 @@ export function createClient() {
       db.objects.push({ name: path, type: file.type, size: file.size }); return Promise.resolve({ data: { path }, error: null });
     } }; } },
     rpc,
-    channel() { const c = { on: () => c, subscribe: () => c }; return c; },
+    channel() { const c = { on: (e, f, cb) => { (W.__rt = W.__rt || []).push(cb); return c; }, subscribe: () => c }; return c; },   // W.__rt: realtime callbacks a test can fire
     removeChannel() {},
   };
 }

@@ -26,7 +26,14 @@ const SOS_ALERT = { not_attempted: 'No alert attempted', disabled: 'Alerts are o
   queue_failed: 'Alert could not be queued: nobody was notified', queued: 'Alert queued (not proof of delivery)' };
 const sosAlert = x => x.dispatch_state === undefined ? '<span class="muted">Unknown (database not updated)</span>'
   : `${esc(SOS_ALERT[x.dispatch_state] || x.dispatch_state)}${x.dispatch_state === 'queued' && x.last_alert_at ? ` <span class="muted">${when(x.last_alert_at)}</span>` : ''}`;
-let D = { sos: [], reports: [], bookings: [], apps: [], reviews: [], care: [], providers: [], errors: [], docs: [], comms: [], tips: [] };
+let D = { sos: [], reports: [], bookings: [], apps: [], reviews: [], care: [], providers: [], errors: [], docs: [], comms: [], tips: [], owners: [], alerts: [], threads: [] };
+// H5: what each list last loaded. A failed refresh keeps the rows already shown and says so; a list that never loaded
+// shows an error, never "none". LS.ok[key] = time of the last good read; LS.fail / LS.denied = keys whose last read failed.
+const LS = { at: 0, ok: {}, fail: {}, denied: {} };
+const isDenied = e => !!e && (['42501', 'PGRST301', 'PGRST302'].includes(e.code) || [401, 403].includes(e.status) || /jwt|permission denied|not authori[sz]ed/i.test(e.message || ''));
+const hhmm = ms => new Date(ms).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+const LIST_NAME = { sos: 'SOS', reports: 'complaints', bookings: 'bookings', apps: 'provider applications', reviews: 'reviews', care: 'care requests', providers: 'providers', errors: 'app errors', docs: 'documents', comms: 'commissions', tips: 'visitor tips', owners: 'case owners', alerts: 'alerts', threads: 'messages' };
+const TAB_KEYS = { sos: ['sos'], sosmap: ['sos'], reports: ['reports'], bookings: ['bookings', 'comms'], apps: ['apps'], docs: ['docs'], tips: ['tips'], msgs: ['threads'], care: ['care'], providers: ['providers'], errors: ['errors'], reviews: ['reviews'], alerts: ['alerts'] };
 const ERR_LIMIT = 2000;   // rows of client_errors read for App health (last 14 days); the page says when there were more
 let tab = 'sos', range = 30, paused = false, filterQ = '';
 // Open panel (reason box or approve form). While one is open, auto-refresh does not re-render (typing is kept).
@@ -59,11 +66,18 @@ function login(msg = '') {
   };
 }
 
+function accessUnknown(email) {
+  root.innerHTML = `<main><section class="panel" role="alert" style="max-width:560px;margin:40px auto"><h2>Could not check team access</h2><p>The check for <b>${esc(email)}</b> did not get an answer (connection or server). Nothing is shown until it does.</p>
+  <div class="row"><button class="btn" id="acc-retry">Try again</button><button class="btn sec" id="acc-out">Sign out</button></div></section></main>`;
+  document.getElementById('acc-retry').onclick = () => start();
+  document.getElementById('acc-out').onclick = async () => { await sb.auth.signOut(); login(); };
+}
 async function start() {
   const { data } = await sb.auth.getSession();
   const u = data.session && data.session.user;
   if (!u || u.is_anonymous) return login();
-  const { data: ok } = await sb.rpc('is_admin');
+  const { data: ok, error: aerr } = await sb.rpc('is_admin').then(x => x, e => ({ data: null, error: e || {} }));
+  if (aerr || (ok !== true && ok !== false)) return accessUnknown(u.email);   // H5: a failed check is not a "no"
   if (!ok) { await sb.auth.signOut(); return login(`${u.email} is not on the Yalla team list yet. Ask the project owner to add it in Supabase (table: admins).`); }
   document.getElementById('who').textContent = u.email; const out = document.getElementById('out'); out.hidden = false; out.onclick = async () => { await sb.auth.signOut(); login(); };
   await load(); render();
@@ -72,15 +86,24 @@ async function start() {
 }
 
 async function load() {
-  const q = (t, o = 'created_at', n = 200) => sb.from(t).select('*').order(o, { ascending: false }).limit(n);
+  const settle = p => Promise.resolve(p).then(r => r || { data: null, error: { message: 'no answer' } }, e => ({ data: null, error: { message: String((e && e.message) || e || 'network') } }));
+  const q = (t, o = 'created_at', n = 200) => settle(sb.from(t).select('*').order(o, { ascending: false }).limit(n));
   const [s, r, b, a, v, c, p, pp, er, dc, cm, tp] = await Promise.all([q('sos_events'), q('reports'), q('bookings'), q('provider_applications'), q('reviews'), q('care_requests'),
-    sb.from('providers').select('*').order('name'), sb.from('provider_private').select('*'), sb.from('client_errors').select('*').gte('created_at', new Date(Date.now() - 14 * 86400000).toISOString()).order('created_at', { ascending: false }).limit(ERR_LIMIT), q('provider_documents', 'created_at', 500), q('booking_commissions', 'created_at', 500), q('community_tips', 'created_at', 500)]);
-  const priv = (pp && pp.data) || [];
-  const [th, ow, al] = await Promise.all([sb.rpc('team_threads'), sb.from('case_owners').select('*'), sb.rpc('team_alerts_list')]);
-  if (chat.open) { const tt = await sb.rpc('team_thread', { p_user: chat.open }); chat.rows = (tt && tt.data) || chat.rows; }
-  D = { owners: (ow && ow.data) || [], alerts: (al && al.data) || [], threads: (th && th.data) || [], sos: s.data || [], reports: r.data || [], bookings: b.data || [], apps: a.data || [], reviews: v.data || [], care: c.data || [],
-    providers: (p.data || []).map(x => Object.assign({}, x, priv.find(y => y.provider_id === x.id) || {}, { id: x.id })),
-    errors: (er && er.data) || [], docs: (dc && dc.data) || [], comms: (cm && cm.data) || [], tips: (tp && tp.data) || [] };
+    settle(sb.from('providers').select('*').order('name')), settle(sb.from('provider_private').select('*')), settle(sb.from('client_errors').select('*').gte('created_at', new Date(Date.now() - 14 * 86400000).toISOString()).order('created_at', { ascending: false }).limit(ERR_LIMIT)), q('provider_documents', 'created_at', 500), q('booking_commissions', 'created_at', 500), q('community_tips', 'created_at', 500)]);
+  const [th, ow, al] = await Promise.all([settle(sb.rpc('team_threads')), settle(sb.from('case_owners').select('*')), settle(sb.rpc('team_alerts_list'))]);
+  if (chat.open) { const tt = await settle(sb.rpc('team_thread', { p_user: chat.open })); if (!tt.error && tt.data) chat.rows = tt.data; }
+  const now = Date.now();
+  const take = (key, res, map) => {
+    if (res && !res.error && Array.isArray(res.data)) { D[key] = map ? map(res.data) : res.data; LS.ok[key] = now; delete LS.fail[key]; delete LS.denied[key]; return true; }
+    LS.fail[key] = 1; if (isDenied(res && res.error)) LS.denied[key] = 1; else delete LS.denied[key]; return false;   // keep what was there
+  };
+  take('sos', s); take('reports', r); take('bookings', b); take('apps', a); take('reviews', v); take('care', c); take('errors', er); take('docs', dc); take('comms', cm); take('tips', tp);
+  take('threads', th); take('owners', ow); take('alerts', al);
+  const oldPriv = Object.fromEntries((D.providers || []).map(x => [x.id, x]));
+  const privOk = pp && !pp.error && Array.isArray(pp.data), priv = privOk ? pp.data : [];
+  take('providers', p, rows => rows.map(x => Object.assign({}, privOk ? priv.find(y => y.provider_id === x.id) || {} : oldPriv[x.id] || {}, x, { id: x.id })));
+  if (!privOk) { LS.fail.providers = 1; if (isDenied(pp && pp.error)) LS.denied.providers = 1; }
+  if (Object.keys(LS.ok).some(k => LS.ok[k] === now)) LS.at = now;
 }
 
 const sel = (table, id, cur, opts, label) => `<select data-t="${table}" data-id="${esc(id)}" aria-label="${esc(label)}">${opts.map(o => `<option ${o === cur ? 'selected' : ''}>${o}</option>`).join('')}</select>`;
@@ -266,6 +289,17 @@ const VIEWS = {
   reviews: () => D.reviews.length ? `<table><tr><th>When</th><th>Provider</th><th>Stars</th><th>Comment</th></tr>${D.reviews.map(x => `<tr><td>${when(x.created_at)}</td><td>${esc(x.provider_id)}</td><td style="color:var(--gold-d)" aria-label="${x.stars} stars">${'★'.repeat(x.stars)}</td><td>${esc(x.comment) || '<span class="muted">—</span>'}</td></tr>`).join('')}</table>` : `<div class="empty">No ratings yet.</div>`
 };
 
+function staleBar() {
+  const f = Object.keys(LS.fail); if (!f.length) return '';
+  const den = f.filter(k => LS.denied[k]), other = f.filter(k => !LS.denied[k]);
+  return `<div class="stalebar" role="alert">${other.length ? `<p>Could not refresh: ${other.map(k => LIST_NAME[k] || k).join(', ')}. ${LS.at ? `Rows shown are from the last good check; nothing was removed.` : 'Nothing has loaded yet.'}</p>` : ''}${den.length ? `<p>Your sign-in has no access to: ${den.map(k => LIST_NAME[k] || k).join(', ')}. Sign out and in again, or ask the owner to check the team list.</p>` : ''}<button class="btn sm" id="rl">Try again</button></div>`;
+}
+function tabBody() {
+  const ks = TAB_KEYS[tab] || [], never = ks.filter(k => LS.fail[k] && !LS.ok[k]);
+  if (never.length) return `<div class="empty" role="alert">${never.some(k => LS.denied[k]) ? 'Your sign-in has no access to this list.' : 'This list has not loaded.'} It is not shown as empty because it may not be. <button class="btn sm" id="rl2">Try again</button></div>`;
+  const stale = ks.filter(k => LS.fail[k] && LS.ok[k]);
+  return (stale.length ? `<p class="xs" role="status">Not refreshed since ${hhmm(Math.min(...stale.map(k => LS.ok[k])))}. Showing the rows loaded then.</p>` : '') + VIEWS[tab]();
+}
 function render() {
   const n = { sos: D.sos.filter(x => x.status === 'new').length, reports: D.reports.filter(x => x.status === 'open').length, apps: D.apps.filter(x => (x.status || 'new') === 'new').length, docs: D.docs.filter(x => x.status === 'pending').length, tips: D.tips.filter(x => x.status === 'pending').length };
   const rev = D.reviews.length ? (D.reviews.reduce((a, x) => a + x.stars, 0) / D.reviews.length).toFixed(1) : '—';
@@ -273,7 +307,7 @@ function render() {
   root.innerHTML = `<main><div class="kpis">${k('sos', 'Open SOS alerts', n.sos, n.sos > 0)}${k('reports', 'Open complaints', n.reports, n.reports > 0)}${k('bookings', 'Bookings', D.bookings.filter(x => x.status !== 'cancelled').length)}${k('care', 'New care requests', D.care.filter(x => x.status === 'new').length, D.care.some(x => x.status === 'new'))}${k('apps', 'New provider applications', n.apps)}${k('docs', 'Documents to check', n.docs)}${k('tips', 'Tips to check', n.tips)}${k('msgs', 'Unread visitor messages', (D.threads || []).reduce((a, x) => a + (x.unread || 0), 0), (D.threads || []).some(x => x.unread))}${k('reviews', 'Average rating', rev)}</div>
   <div class="tabs">${[['overview', 'Overview'], ['sos', 'SOS', n.sos], ['sosmap', 'SOS map'], ['reports', 'Complaints', n.reports], ['care', 'Care requests', D.care.filter(x => x.status === 'new').length], ['bookings', 'Bookings'], ['apps', 'Provider applications', n.apps], ['docs', 'Documents', n.docs], ['tips', 'Visitor tips', n.tips], ['msgs', 'Messages', (D.threads || []).reduce((a, x) => a + (x.unread || 0), 0)], ['alerts', 'Alerts for visitors', (D.alerts || []).filter(a => !a.withdrawn_at && new Date(a.ends_at) > new Date()).length], ['points', 'Loyalty points'], ['providers', 'Providers'], ['reviews', 'Ratings'], ['errors', 'App errors', D.errors.filter(x => Date.now() - new Date(x.created_at) < 86400000).length]].map(([id, l, c]) => `<button class="tab ${tab === id ? 'on' : ''}" data-tab="${id}" aria-pressed="${tab === id}">${l}${c ? ` (${c})` : ''}</button>`).join('')}<button class="tab" id="rf">↻ Refresh</button></div>
   <div class="tabs" style="margin-top:0"><input id="fq" placeholder="Filter this table…" aria-label="Filter this table" value="${esc(filterQ)}" class="filter"><button class="tab" id="csv">⬇ CSV</button><button class="tab" id="prt">Print</button><button class="tab ${paused ? 'on' : ''}" id="pz">${paused ? '▶ Resume auto-refresh' : 'Pause auto-refresh'}</button></div>
-  ${lateCases() ? `<p class="latebar" role="alert">${lateCases()} case${lateCases() > 1 ? 's are' : ' is'} past the reply-by time (complaints, care requests, messages). Assign an owner and reply.</p>` : ''}<div id="tv">${VIEWS[tab]()}</div><p class="xs muted" style="margin-top:14px">Keys: R refresh. Updates every 30 seconds unless paused or a form is open. New SOS alerts appear instantly while this page is open, and as phone notifications in the ntfy app.</p></main>`;
+  ${lateCases() ? `<p class="latebar" role="alert">${lateCases()} case${lateCases() > 1 ? 's are' : ' is'} past the reply-by time (complaints, care requests, messages). Assign an owner and reply.</p>` : ''}${staleBar()}<div id="tv">${tabBody()}</div><p class="xs muted" style="margin-top:14px">${LS.at ? `Last checked ${hhmm(LS.at)}. ` : ''}Keys: R refresh. Updates every 30 seconds unless paused or a form is open. New SOS alerts appear instantly while this page is open, and as phone notifications in the ntfy app.</p></main>`;
   afterRender();
   const f = document.querySelector('#lp, #rn, #ap-egp'); if (f) f.focus();
 }
@@ -378,9 +412,10 @@ function wire() {
       if (x) x.commission_pct = pct; toast(pct == null ? 'Saved: no commission rate (new bookings get no record).' : `Saved: ${pct} % on new bookings. Not charged.`); return;
     }
     const c = e.target.closest('[data-prov]');
-    if (c) { const { error } = await sb.from('providers').update({ [c.dataset.f]: c.checked }).eq('id', c.dataset.prov); if (error) { toast(codeText('error:' + error.message)); c.checked = !c.checked; } else { const x = D.providers.find(y => y.id === c.dataset.prov); if (x) x[c.dataset.f] = c.checked; toast('Saved'); } return; }
+    if (c) { const { data: rw, error: e0 } = await sb.from('providers').update({ [c.dataset.f]: c.checked }).eq('id', c.dataset.prov).select('id'); const error = e0 || ((rw || []).length !== 1 ? { message: 'not confirmed' } : null); if (error) { toast(codeText('error:' + error.message)); c.checked = !c.checked; } else { const x = D.providers.find(y => y.id === c.dataset.prov); if (x) x[c.dataset.f] = c.checked; toast('Saved'); } return; }
     const s = e.target.closest('select[data-t]');
-    if (s) { const { error } = await sb.from(s.dataset.t).update({ status: s.value }).eq('id', s.dataset.id); toast(error ? codeText('error:' + error.message) : 'Saved'); if (!error) { await load(); render(); } }
+    if (s) { const { data: rw, error: e0 } = await sb.from(s.dataset.t).update({ status: s.value }).eq('id', s.dataset.id).select('id'); const error = e0 || ((rw || []).length !== 1 ? { message: 'not confirmed' } : null);
+      toast(error ? (e0 ? codeText('error:' + e0.message) : 'Not saved: the server did not confirm the change. Try again.') : 'Saved'); if (!error) { await load(); render(); } else { const old = (D[{ provider_applications: 'apps', reports: 'reports', care_requests: 'care', sos_events: 'sos', bookings: 'bookings' }[s.dataset.t]] || []).find(y => String(y.id) === s.dataset.id); if (old && old.status) s.value = old.status; } }
   });
   root.addEventListener('click', async e => {
     const a = e.target.closest('[data-ack]');
@@ -389,6 +424,7 @@ function wire() {
     if (wd) { wd.disabled = true; const r = await rpcCode('team_withdraw_alert', { p_id: Number(wd.dataset.alwd) }); toast(r === 'ok' ? 'Withdrawn. It disappears from the app at its next check.' : (ALERT_CODE[r] || r)); await load(); render(); return; }
     const rg = e.target.closest('[data-range]'); if (rg) { range = +rg.dataset.range; render(); return; }
     if (e.target.id === 'pz') { paused = !paused; render(); return; }
+    if (e.target.id === 'rl' || e.target.id === 'rl2') { e.target.disabled = true; await load(); render(); toast(Object.keys(LS.fail).length ? 'Some lists still did not load' : 'Updated'); return; }
     if (e.target.id === 'prt') { window.print(); return; }
     if (e.target.id === 'csv') { const rows = [...document.querySelectorAll('#tv table tr')].filter(tr => tr.style.display !== 'none').map(tr => [...tr.children].map(td => csvCell(td.querySelector('select') ? td.querySelector('select').value : td.querySelector('input[type=checkbox]') ? (td.querySelector('input').checked ? 'yes' : 'no') : td.innerText)).join(',')); const blob = new Blob(['﻿' + rows.join('\n')], { type: 'text/csv' }); const l = document.createElement('a'); l.href = URL.createObjectURL(blob); l.download = 'yalla-' + tab + '-' + new Date().toISOString().slice(0, 10) + '.csv'; l.click(); return; }
     const t = e.target.closest('[data-tab]'); if (t) { tab = t.dataset.tab; panel = null; render(); return; }

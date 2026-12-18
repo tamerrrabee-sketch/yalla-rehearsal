@@ -58,22 +58,46 @@ function login(msg = '') {
   };
 }
 
+// H5: each list remembers when it last loaded. A failed read keeps the rows already shown; a list that never
+// loaded shows an error, never "nothing here"; a refused read (expired sign-in, no access) says so.
+const LS = { ok: {}, fail: {}, denied: {} };
+const isDenied = e => !!e && (['42501', 'PGRST301', 'PGRST302'].includes(e.code) || [401, 403].includes(e.status) || /jwt|permission denied|not authori[sz]ed/i.test(e.message || ''));
+const settle = p => Promise.resolve(p).then(r => r || { data: null, error: { message: 'no answer' } }, e => ({ data: null, error: { message: String((e && e.message) || e || 'network') } }));
+function took(key, r, okShape) {
+  if (r && !r.error && okShape(r.data)) { LS.ok[key] = Date.now(); delete LS.fail[key]; delete LS.denied[key]; return true; }
+  LS.fail[key] = 1; if (isDenied(r && r.error)) LS.denied[key] = 1; else delete LS.denied[key]; return false;
+}
+const arr = d => Array.isArray(d);
 async function loadBookings() {
-  const { data } = await sb.from('bookings').select('id,title,subtitle,scheduled_for,total_egp,status,visitor_name,meeting_point,provider_note,created_at,accepted_at,completed_at,slot_id').order('created_at', { ascending: false }).limit(300);
-  BK = data || [];
+  const r = await settle(sb.from('bookings').select('id,title,subtitle,scheduled_for,total_egp,status,visitor_name,meeting_point,provider_note,created_at,accepted_at,completed_at,slot_id').order('created_at', { ascending: false }).limit(300));
+  if (took('bk', r, arr)) BK = r.data;
 }
 async function loadServices() {
-  const { data } = await sb.from('provider_services').select('id,title_en,title_ar,duration_min,price_egp,active,sort').eq('provider_id', ME.id).order('sort').order('created_at');
-  SV = data || [];
+  const r = await settle(sb.from('provider_services').select('id,title_en,title_ar,duration_min,price_egp,active,sort').eq('provider_id', ME.id).order('sort').order('created_at'));
+  if (took('sv', r, arr)) SV = r.data;
 }
 async function loadSlots() {
-  const { data } = await sb.from('availability_slots').select('id,starts_at,ends_at,capacity,open').eq('provider_id', ME.id).gte('ends_at', new Date().toISOString()).order('starts_at').limit(500);
-  SL = data || [];
+  const r = await settle(sb.from('availability_slots').select('id,starts_at,ends_at,capacity,open').eq('provider_id', ME.id).gte('ends_at', new Date().toISOString()).order('starts_at').limit(500));
+  if (took('sl', r, arr)) SL = r.data;
 }
 async function loadDocs() {
-  const [{ data: a }, { data: d }] = await Promise.all([sb.rpc('my_provider_application'),
-    sb.from('provider_documents').select('id,kind,status,review_note,file_name,created_at').order('created_at', { ascending: false }).limit(100)]);
-  APP = a || null; DOCS = d || [];
+  const [a, d] = await Promise.all([settle(sb.rpc('my_provider_application')),
+    settle(sb.from('provider_documents').select('id,kind,status,review_note,file_name,created_at').order('created_at', { ascending: false }).limit(100))]);
+  if (took('app', a, () => true)) APP = a.data || null;   // null = no application (an answer, not a failure)
+  if (took('docs', d, arr)) DOCS = d.data;
+}
+const hhmm = ms => new Date(ms).toLocaleTimeString(LOCALES[L], { timeZone: TZ, hour: '2-digit', minute: '2-digit' });
+// The list, its stale note, or an honest "not loaded" in place of an empty state.
+function listOr(key, has, body, emptyKey) {
+  const retry = `<button class="btn sec sm" data-reload="1" style="margin-top:8px">${t('ldRetry')}</button>`;
+  if (LS.fail[key] && !LS.ok[key]) return `<div class="empty" role="alert">${LS.denied[key] ? t('ldDenied') : t('ldFail')}<br>${retry}</div>`;
+  const stale = LS.fail[key] ? `<p class="xs" role="status" style="margin:0 0 8px">${LS.denied[key] ? t('ldDenied') : t('ldStale', { t: hhmm(LS.ok[key]) })} ${retry}</p>` : '';
+  return stale + (has ? body : `<div class="empty">${t(emptyKey)}</div>`);
+}
+function whoUnknown() {
+  root.innerHTML = `<div class="card" role="alert" style="margin-top:30px"><h2 style="margin:0 0 6px">${t('ldWho')}</h2><p class="small muted">${t('ldWhoD')}</p>
+  ${LS.denied.who || LS.denied.app ? `<p class="small">${t('ldDenied')}</p>` : ''}<button class="btn" id="who-retry" style="width:100%;margin-top:10px">${t('ldRetry')}</button></div>`;
+  document.getElementById('who-retry').onclick = () => start();
 }
 const load = () => Promise.all([loadBookings(), loadServices(), loadSlots(), loadDocs()]);
 
@@ -81,10 +105,12 @@ async function start() {
   const { data } = await sb.auth.getSession();
   const u = data.session && data.session.user;
   if (!u || u.is_anonymous) return login();
-  const { data: rows } = await sb.rpc('my_provider');
-  ME = rows && rows[0];
   const out = document.getElementById('out'); out.hidden = false; out.onclick = async () => { await sb.auth.signOut(); if (ch) sb.removeChannel(ch); ch = null; login(); };
   UID = u.id;
+  // H5: an unanswered lookup is not "not a provider": no application form until it is answered
+  const who = await settle(sb.rpc('my_provider'));
+  if (!took('who', who, arr)) return whoUnknown();
+  ME = who.data[0] || null;
   if (!ME) { await loadDocs(); renderApplicant(); return; }
   await load(); render();
   ch = sb.channel('prov-' + ME.id).on('postgres_changes', { event: '*', schema: 'public', table: 'bookings', filter: 'provider_id=eq.' + ME.id }, async p => {
@@ -109,9 +135,10 @@ function requestsView() {
   const m0 = new Date(); m0.setDate(1); m0.setHours(0, 0, 0, 0);
   const earned = BK.filter(b => b.status === 'completed' && new Date(b.completed_at || b.created_at) >= m0).reduce((a, b) => a + (b.total_egp || 0), 0);
   const list = BK.filter(groups[tab]);
-  return `<div class="kpis"><div class="kpi"><div class="n">${num(BK.filter(groups.new).length)}</div><div class="xs muted">${t('kNew')}</div></div><div class="kpi"><div class="n">${num(BK.filter(groups.up).length)}</div><div class="xs muted">${t('kUp')}</div></div><div class="kpi"><div class="n ltr" style="font-size:18px">${egp(earned)}</div><div class="xs muted">${t('kMonth')}</div></div></div>
-  <div class="tabs">${['new', 'up', 'now', 'done'].map(k => `<button class="tab ${tab === k ? 'on' : ''}" aria-pressed="${tab === k}" data-tab="${k}">${t('t_' + k)} (${num(BK.filter(groups[k]).length)})</button>`).join('')}</div>
-  ${list.length ? list.map(card).join('') : `<div class="empty">${t('none')}</div>`}
+  const nk = n => (LS.ok.bk ? num(n) : '—');
+  return `<div class="kpis"><div class="kpi"><div class="n">${nk(BK.filter(groups.new).length)}</div><div class="xs muted">${t('kNew')}</div></div><div class="kpi"><div class="n">${nk(BK.filter(groups.up).length)}</div><div class="xs muted">${t('kUp')}</div></div><div class="kpi"><div class="n ltr" style="font-size:18px">${LS.ok.bk ? egp(earned) : '—'}</div><div class="xs muted">${t('kMonth')}</div></div></div>
+  <div class="tabs">${['new', 'up', 'now', 'done'].map(k => `<button class="tab ${tab === k ? 'on' : ''}" aria-pressed="${tab === k}" data-tab="${k}">${t('t_' + k)} (${nk(BK.filter(groups[k]).length)})</button>`).join('')}</div>${LS.ok.bk ? `<p class="xs muted" style="margin:0 0 8px">${t('ldChecked', { t: hhmm(LS.ok.bk) })}</p>` : ''}
+  ${listOr('bk', list.length, list.map(card).join(''), 'none')}
   <div class="card" style="margin-top:18px"><div class="b"><span aria-hidden="true">🔔 </span>${t('alertsT')}</div><div class="xs muted" style="margin-top:4px">${t('alertsD')}</div>
   ${ME.ntfy_topic ? `<div class="small" style="margin-top:10px">${t('topic')}: <b class="ltr">${esc(ME.ntfy_topic)}</b></div><div class="row wrap" style="margin-top:10px"><a class="btn sm" style="display:inline-grid;place-items:center;text-decoration:none" href="https://ntfy.sh/${encodeURIComponent(ME.ntfy_topic)}" target="_blank" rel="noopener">${t('openNtfy')}</a><button class="btn sec sm" id="aoff">${t('alertsOff')}</button></div>` : `<button class="btn sm" style="margin-top:10px" id="aon">${t('alertsOn')}</button>`}</div>
   <p class="xs muted">${t('rules')}</p>`;
@@ -122,7 +149,7 @@ function servicesView() {
   const f = editSvc || {};
   const items = SV.map(s => `<div class="item"><div><div class="b">${esc(svcTitle(s))}</div><div class="xs muted"><span class="ltr">${num(s.duration_min)}</span> ${t('min')} · <b class="ltr">${egp(s.price_egp)}</b></div></div>
     <div class="row"><span class="tag ${s.active ? 'completed' : 'cancelled'}">${s.active ? t('shown') : t('notShown')}</span><button class="btn sec sm" data-esvc="${s.id}">${t('edit')}</button></div></div>`).join('');
-  return `<div class="card"><p class="small muted" style="margin:0 0 8px">${t('svcIntro')}</p>${SV.length ? items : `<div class="empty">${t('svcNone')}</div>`}</div>
+  return `<div class="card"><p class="small muted" style="margin:0 0 8px">${t('svcIntro')}</p>${listOr('sv', SV.length, items, 'svcNone')}</div>
   <form class="card" id="svcf" novalidate><h2 class="b" style="font-size:16px;margin:0">${f.id ? t('svcEdit') : t('svcAdd')}</h2>
     <label>${t('titleEn')}<input id="sv-en" dir="ltr" lang="en" maxlength="120" required value="${esc(f.title_en || '')}" placeholder="${esc(makeT('en')('titlePh'))}"></label>
     <label>${t('titleAr')}<input id="sv-ar" dir="rtl" lang="ar" maxlength="120" value="${esc(f.title_ar || '')}" placeholder="${esc(makeT('ar')('titlePh'))}"></label>
@@ -148,7 +175,7 @@ function slotsView() {
       <div class="row wrap" style="justify-content:flex-end"><span class="tag ${s.open ? 'completed' : 'cancelled'}">${s.open ? t('open') : t('closed')}</span>
       <button class="btn sec sm" data-eslot="${s.id}">${t('edit')}</button><button class="btn sec sm" data-tslot="${s.id}">${s.open ? t('close') : t('reopen')}</button>${n ? '' : `<button class="btn bad sm" data-dslot="${s.id}">${t('del')}</button>`}</div></div>`;
   }
-  return `<div class="card"><p class="small muted" style="margin:0 0 8px">${t('slotIntro')}</p>${SL.length ? list : `<div class="empty">${t('slotNone')}</div>`}</div>
+  return `<div class="card"><p class="small muted" style="margin:0 0 8px">${t('slotIntro')}</p>${listOr('sl', SL.length, list, 'slotNone')}</div>
   <form class="card" id="slotf" novalidate><h2 class="b" style="font-size:16px;margin:0">${f.id ? t('slotEdit') : t('slotAdd')}</h2>
     ${fTaken ? `<p class="xs muted">${t('keepBooked')}</p>` : ''}
     <div class="grid3"><label>${t('date')}<input id="sl-d" type="date" dir="ltr" required value="${fp.date}" ${fTaken ? 'disabled' : ''}></label>
@@ -181,7 +208,7 @@ function docsView() {
     <div class="msg" id="dc-msg" role="alert"></div>
     <button class="btn" type="submit" style="width:100%;margin-top:12px">${t('docUpload')}</button></form>`;
   return `${app}<section class="card" aria-labelledby="docs-h"><h2 class="b" id="docs-h" style="font-size:16px;margin:0">${t('docsT')}</h2><p class="xs muted" style="margin:4px 0 8px">${t('docsPrivate')}</p>
-    ${DOCS.length ? list : `<div class="empty">${t('docsNone')}</div>`}</section>${form}`;
+    ${listOr('docs', DOCS.length, list, 'docsNone')}</section>${form}`;
 }
 
 function applyView() {
@@ -196,6 +223,7 @@ function applyView() {
 }
 
 function renderApplicant() {
+  if (!LS.ok.app) return whoUnknown();   // never offer to apply on an unanswered lookup
   root.innerHTML = APP ? `<div style="margin-top:16px">${docsView()}</div>` : applyView();
 }
 
@@ -210,7 +238,11 @@ async function sendApplication(e) {
     if (error) { msg.textContent = t('e_app_generic'); return; }
   } catch (_) { msg.textContent = t('e_app_generic'); return; }
   finally { btn.disabled = false; }
-  toast(t('appSent')); await loadDocs(); renderApplicant();
+  await loadDocs();
+  if (LS.ok.app && APP) { toast(t('appSent')); renderApplicant(); return; }
+  // stored or not, the server has not shown it yet: no "sent" and no second form (that could make a duplicate)
+  root.innerHTML = `<div class="card" role="alert" style="margin-top:30px"><p class="b">${t('appUnconf')}</p><button class="btn" id="who-retry" style="width:100%;margin-top:10px">${t('ldRetry')}</button></div>`;
+  document.getElementById('who-retry').onclick = () => start();
 }
 
 async function uploadDoc(e) {
@@ -283,6 +315,7 @@ async function saveSlot(e) {
 
 root.addEventListener('submit', e => { const f = { svcf: saveService, slotf: saveSlot, docf: uploadDoc, appf: sendApplication }[e.target.id]; if (f) f(e); });
 root.addEventListener('click', async e => {
+  if (e.target.closest('[data-reload]')) { e.target.disabled = true; await (ME ? load() : loadDocs()); ME ? render() : renderApplicant(); return; }
   const sc = e.target.closest('[data-sect]'); if (sc) { sect = sc.dataset.sect; editSvc = editSlot = null; render(); return; }
   const tb = e.target.closest('[data-tab]'); if (tb) { tab = tb.dataset.tab; render(); return; }
   const es = e.target.closest('[data-esvc]'); if (es) { editSvc = SV.find(s => s.id === es.dataset.esvc) || null; render(); document.getElementById('sv-en').focus(); return; }

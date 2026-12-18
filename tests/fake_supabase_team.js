@@ -9,6 +9,10 @@ for (const t of TABLES) db[t] = db[t] || [];
 const calls = W.__calls || (W.__calls = []);
 const ok = data => Promise.resolve({ data, error: null });
 const isAdmin = () => db.admin !== false;
+// H5 failure hooks: db.fail[table] / db.failRpc[name] = 'net' (no answer) or 'denied' (expired sign-in / no access);
+// db.noMatch = an update that matches no row (as row-level security does). An update answers .select() with the rows it changed.
+const failed = (kind, what) => Promise.resolve({ data: null, error: kind === 'denied' ? { message: 'permission denied for ' + what, code: '42501' } : { message: 'Failed to fetch' } });
+const done = res => { const p = Promise.resolve(res); p.select = () => Promise.resolve(res.error ? res : { data: res.rows || [], error: null }); return p; };
 
 function query(table) {
   let rows = (db[table] || []).slice(); let upd = null;
@@ -22,14 +26,15 @@ function query(table) {
       if (upd) {
         calls.push(['update', table, upd, v]);
         const r = db[table].find(x => x[c] === v);
-        if (table === 'provider_applications' && upd.status && ['approved', 'rejected'].includes(r.status)) return Promise.resolve({ data: null, error: { message: 'application_closed' } });
-        if (table === 'provider_applications' && ['approved', 'rejected'].includes(upd.status)) return Promise.resolve({ data: null, error: { message: 'use_approval_flow' } });
-        if (table === 'providers' && upd.verified === true) return Promise.resolve({ data: null, error: { message: 'use_verification_flow' } });
-        Object.assign(r, upd); return Promise.resolve({ data: null, error: null });
+        if (table === 'provider_applications' && upd.status && ['approved', 'rejected'].includes(r.status)) return done({ data: null, error: { message: 'application_closed' } });
+        if (table === 'provider_applications' && ['approved', 'rejected'].includes(upd.status)) return done({ data: null, error: { message: 'use_approval_flow' } });
+        if (table === 'providers' && upd.verified === true) return done({ data: null, error: { message: 'use_verification_flow' } });
+        if (db.noMatch) return done({ data: null, error: null, rows: [] });
+        Object.assign(r, upd); return done({ data: null, error: null, rows: [{ id: r.id }] });
       }
       rows = rows.filter(r => r[c] === v); return q;
     },
-    then(res, rej) { calls.push(['from', table]); return Promise.resolve({ data: JSON.parse(JSON.stringify(rows)), error: null }).then(res, rej); },
+    then(res, rej) { calls.push(['from', table]); const f = (db.fail || {})[table]; if (f) return failed(f, table).then(res, rej); return Promise.resolve({ data: JSON.parse(JSON.stringify(rows)), error: null }).then(res, rej); },
   };
   return q;
 }
@@ -43,6 +48,7 @@ function missing(docs, kind) {
 
 function rpc(name, a) {
   calls.push(['rpc', name, a]);
+  const fr = (db.failRpc || {})[name]; if (fr) return failed(fr, name);
   if (name === 'is_admin') return ok(isAdmin());
   if (!isAdmin() && name !== 'is_admin') return ok('not_team');
   // Phase 10 team chat (rules proven by supabase/tests/phase10_chat_test.sql)
