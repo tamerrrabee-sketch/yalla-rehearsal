@@ -14,9 +14,30 @@ const CDN = ['esm.sh', 'unpkg.com', 'fonts.googleapis.com', 'fonts.gstatic.com']
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting()));
 });
+// H6: an open page from the previous version still needs its own screen files after an update. Keep the cache of the
+// version that was active before this one (by activation order, so a rollback keeps the newer one too); delete older.
+const META = CACHE_PREFIX + 'meta';
+const KEEP = 2;   // this version and the one active before it
+async function activationOrder() {
+  const m = await caches.open(META), hit = await m.match('order');
+  let order = []; try { order = hit ? await hit.json() : []; } catch (_) { order = []; }
+  order = order.filter(v => typeof v === 'string' && v !== VERSION).concat(VERSION).slice(-KEEP);
+  await m.put('order', new Response(JSON.stringify(order), { headers: { 'content-type': 'application/json' } }));
+  return order;
+}
 self.addEventListener('activate', e => {
-  e.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(k => k.startsWith(CACHE_PREFIX) && k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim()));
+  e.waitUntil(activationOrder().then(order => caches.keys().then(keys => Promise.all(keys
+    .filter(k => k.startsWith(CACHE_PREFIX) && k !== META && !order.includes(k.slice(CACHE_PREFIX.length)))
+    .map(k => caches.delete(k))))).then(() => self.clients.claim()));
 });
+// Content-addressed files: this version's cache first, then the kept previous version's (an older page's own chunks).
+async function fromKept(req) {
+  const own = await (await caches.open(CACHE)).match(req, { ignoreSearch: true }); if (own) return own;
+  for (const k of (await caches.keys()).filter(k => k.startsWith(CACHE_PREFIX) && k !== CACHE && k !== META)) {
+    const hit = await (await caches.open(k)).match(req, { ignoreSearch: true }); if (hit) return hit;
+  }
+  return null;
+}
 self.addEventListener('fetch', e => {
   const req = e.request;
   if (req.method !== 'GET') return;
@@ -33,7 +54,7 @@ self.addEventListener('fetch', e => {
   }
   // Build bundles are content-addressed and precached. Do not wait for a failed network request offline.
   if (same && /-[\w-]{8}\.(js|css)$/.test(url.pathname)) {
-    e.respondWith(caches.open(CACHE).then(c => c.match(req, { ignoreSearch: true })).then(hit => hit || fetch(req)));
+    e.respondWith(fromKept(req).then(hit => hit || fetch(req)));
     return;
   }
   // Photos and icons never change once published: serve them from the cache first.
