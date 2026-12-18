@@ -117,8 +117,24 @@ async def main():
         await pg.reload(); await pg.wait_for_timeout(1500); await open_tools(pg)
         check(await pg.evaluate("[...document.querySelectorAll('.tl9d[open]')].map(d=>d.dataset.cat)") == ['grpMoney'], 'open category kept after reload in Arabic')
         await ctx.close()
+        # Regression 4: the search-mode rule must not depend on :has() (older iPhones drop the whole selector list), and the
+        # quick-start row is shown only when one of its own shortcuts matches, driven by the data-hit attribute
+        ctx = await b.new_context(viewport={'width': 390, 'height': 844}); pg = await ctx.new_page()
+        await pg.add_init_script(STATE % ('en', 'light'))
+        await pg.goto(BASE, wait_until='load'); await pg.wait_for_timeout(1500); await open_tools(pg)
+        css_has = await pg.evaluate("""[...document.styleSheets].flatMap(s=>{try{return [...s.cssRules]}catch(_){return []}}).map(r=>r.cssText).filter(t=>t.includes('.tl9')&&t.includes(':has(')).length""")
+        check(css_has == 0, f'no :has() in Travel Tools rules ({css_has})')
+        for q, row_shown, quick in [('airport', True, ['arrival']), ('taxi', True, ['move']), ('currency', False, []), ('zzzz', False, []), ('', None, None)]:
+            await pg.fill('#tl9-q', q); await pg.wait_for_timeout(200)
+            st = await pg.evaluate("[document.querySelector('.tl9q').hasAttribute('data-hit'), !!document.querySelector('.tl9q').offsetParent, [...document.querySelectorAll('.tl9qb')].filter(b=>b.offsetParent).map(b=>b.dataset.v), !!document.querySelector('.tl9help').offsetParent, !document.querySelector('.tl9none').hidden]")
+            if q:
+                check(st[0] == row_shown and st[1] == row_shown and st[2] == quick and not st[3], f'search {q!r}: data-hit/row/shortcuts/help {st}')
+                check(st[4] == (q == 'zzzz'), f'search {q!r}: no-results message {st[4]}')
+            else:
+                check(not st[0] and st[1] and len(st[2]) == 4 and st[3] and not st[4], f'cleared search restores the top section {st}')
+        await ctx.close()
         await b.close()
     if FAILS:
         print('TRAVEL TOOLS CHECK FAILED:'); [print(' -', f) for f in FAILS]; sys.exit(1)
-    print(f'Travel Tools checks OK ({len(EXPECTED)} tools as in v83, shortcuts, search, pins/recent, remembered categories, Help/SOS, offline, axe 0; regressions: shortcut search EN/AR opens arrival/move, typing+caret+focus kept through re-render, categories open across EN/AR switch)')
+    print(f'Travel Tools checks OK ({len(EXPECTED)} tools as in v83, shortcuts, search, pins/recent, remembered categories, Help/SOS, offline, axe 0; regressions: shortcut search EN/AR opens arrival/move, typing+caret+focus kept through re-render, categories open across EN/AR switch, search rules without :has())')
 asyncio.run(main())

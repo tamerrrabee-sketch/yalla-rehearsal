@@ -113,7 +113,10 @@ function applyFilter() {
   let n = 0;
   main.classList.toggle('tl9on', !!q);
   // Airport arrival and Getting around live only in the quick-start row, so they are searched there.
-  main.querySelectorAll('.tl9qb[data-only-here]').forEach(b => { const ok = !!q && hit(b); b.classList.toggle('tl9hit', ok); if (ok) n++; });
+  let quick = 0;
+  main.querySelectorAll('.tl9qb[data-only-here]').forEach(b => { const ok = !!q && hit(b); b.classList.toggle('tl9hit', ok); if (ok) quick++; });
+  const row = main.querySelector('.tl9q'); if (row) row.toggleAttribute('data-hit', quick > 0);
+  n += quick;
   main.querySelectorAll('.tl9d').forEach(d => {
     let c = 0;
     d.querySelectorAll('.tgrid>button').forEach(b => { const ok = !q || hit(b); b.hidden = !ok; if (ok) c++; });
