@@ -299,7 +299,7 @@ document.addEventListener('click',async e=>{const el=e.target.closest('[data-act
   addBooking({kind:'guide',pid:b.pid,serviceId:sv?.id||null,slotId:slot.slot_id,title:sv?((S.lang==='ar'&&sv.title_ar)||sv.title_en):b.title,sub:b.sub,total:sv?sv.price_egp:b.lines[0][1],when:new Date(slot.starts_at).toISOString(),people:1,meet:((document.getElementById('c-meet')||{}).value||'').trim().slice(0,200)});break}
  case 'retryBooking':{const b=S.bookings.find(x=>x.id===d.id);if(b&&['pending','sending'].includes(b.status)&&!b.cloudId){if(navigator.onLine&&window.YC?.enabled&&YC.saveBooking)void submitBooking(b);else toast(t('bookOnline'))}break}
  case 'chatDemo':toast(S.lang==='ar'?'كريم: "أنا عند البوابة ٢" (مترجم تلقائيًا · تجريبي)':'Karim: “I’m at gate 2” (auto-translated from Arabic · demo)');break;
- case 'rsel':view.p.sel=d.v;render();break;
+ case 'rsel':{const ta=document.getElementById('r-txt');if(ta)view.p.txt=ta.value;view.p.sel=d.v;render();const nb=document.querySelector('[data-act=rsel][data-v="'+d.v+'"]');if(nb)nb.focus();break}
  case 'joinSend':{
   if(view.name!=='join'||el.disabled||LIVE.joinSending)break;
   const g=id=>(document.getElementById(id)?.value||'').trim();
@@ -340,7 +340,16 @@ document.addEventListener('click',async e=>{const el=e.target.closest('[data-act
  S.spend=S.spend||[];S.spend.push({a:Math.round(a),n,d:view.p.day||0,at:Date.now(),c:+((document.getElementById('sp-cat')||{}).value||5)});save();render();break}
  case 'spendRm':{S.spend=(S.spend||[]).filter(x=>String(x.at)!==d.id);save();render();break}
  case 'shareApp':{const u='https://tamerrrabee-sketch.github.io/yalla-app/';if(navigator.share)navigator.share({title:'Yalla',text:t('shareAppMsg'),url:u}).catch(()=>{});else if(navigator.clipboard)navigator.clipboard.writeText(u).then(()=>toast(t('copiedLink')));break}
- case 'sendReport':{const cn='TM-'+Math.floor(100000+Math.random()*900000);const b=S.bookings.find(x=>x.id===view.p.id);if(b){b.status='reported';b.caseNo=cn}S.reports.push({id:cn,type:view.p.sel||'r_over',text:(document.getElementById('r-txt')||{}).value||'',booking:view.p.id||null,at:Date.now()});save();if(window.YC)YC.saveReport(S.reports[S.reports.length-1],b);view.p.sent=cn;render();break}
+ case 'sendReport':{// H2: a report is 'received' only when the Yalla server accepted it; a retry keeps the same reference
+  const ta=document.getElementById('r-txt');const txt=ta?ta.value:(view.p.txt||'');view.p.txt=txt;
+  let r=view.p.rid&&S.reports.find(x=>x.id===view.p.rid);if(r&&r.state==='pending')break;
+  if(!r){r={id:reportRef(),type:view.p.sel||'r_over',text:txt,booking:view.p.id||null,at:Date.now(),state:'pending'};S.reports.push(r);view.p.rid=r.id}
+  else{r.type=view.p.sel||r.type;r.text=txt;r.state='pending';r.code=null}
+  save();render();const res=await (window.YC&&YC.sendReport?YC.sendReport(r):Promise.resolve({ok:false,code:'not_connected'})).catch(()=>({ok:false,code:'unknown'}));
+  const cur=S.reports.find(x=>x.id===r.id);if(!cur)break;
+  if(res&&res.ok){cur.state='received';cur.synced=true;cur.serverAt=res.at||null;const bk=cur.booking&&S.bookings.find(x=>x.id===cur.booking);if(bk)bk.caseNo=cur.id}
+  else{cur.state='failed';cur.code=(res&&res.code)||(res&&res.msg?'not_connected':'unknown')}
+  save();if(view.name==='report'&&view.p.rid===cur.id)render();break}
  case 'pct':view.p.pct=+d.v;render();break;
  case 'ef':view.p.f=d.v;render();break;
  case 'quote':go('careReq',{i:+d.i});break;
@@ -628,7 +637,9 @@ document.addEventListener('keydown',e=>{if(e.ctrlKey||e.metaKey||e.altKey)return
  if(e.key==='t'||e.key==='T')go('tools');else if(e.key==='s'||e.key==='S')go('settings');else if(e.key==='/'){e.preventDefault();go('search');setTimeout(()=>{const i=document.getElementById('srch-q');if(i)i.focus()},50)}});
 
 // ---------------- v6: 100 more features ----------------
-['trips','packCustom','todoCustom','pins','phFav','recentTools'].forEach(k=>{if(!Array.isArray(S[k]))S[k]=[]});['visitedAt','prate','dayNames','cityStamps'].forEach(k=>{if(!S[k]||typeof S[k]!=='object')S[k]={}});
+['trips','packCustom','todoCustom','pins','phFav','recentTools'].forEach(k=>{if(!Array.isArray(S[k]))S[k]=[]});
+// H2: a report left 'pending' by a closed app is uncertain; older reports never had a state (sent in the background).
+(Array.isArray(S.reports)?S.reports:(S.reports=[])).forEach(r=>{if(!r||typeof r!=='object')return;if(r.state==='pending'){r.state='failed';r.code='unknown'}else if(!r.state){r.state=r.synced?'received':'failed';r.code=r.synced?null:'legacy'}});['visitedAt','prate','dayNames','cityStamps'].forEach(k=>{if(!S[k]||typeof S[k]!=='object')S[k]={}});
 const appendMain=(h,x)=>{const i=h.lastIndexOf('</main>');return i<0?h+x:h.slice(0,i)+x+h.slice(i)};
 const ARSPEAK=(txt,rate)=>{try{speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(txt);const vs=speechSynthesis.getVoices();u.voice=vs.find(v=>/^ar-EG/i.test(v.lang))||vs.find(v=>/^ar/i.test(v.lang))||null;u.lang=u.voice?u.voice.lang:'ar-EG';u.rate=rate||.85;speechSynthesis.speak(u)}catch(_){toast(t('noArVoice'))}};
 const fileSize=n=>n<1024?n+' B':n<1048576?(n/1024).toFixed(1)+' KB':(n/1048576).toFixed(1)+' MB';
@@ -686,6 +697,8 @@ function drawDayMap(){const el=document.getElementById('dmap'),LF=window.L;if(!e
 const planCode=()=>S.itin.map(day=>day.filter(x=>PLACES[x.id]).map(x=>x.id+'@'+String(x.time||'').replace(':','')).join(',')).join(';');
 /* H7: a share link must open on other phones, so it always uses a real HTTPS address: YALLA_CONFIG.shareOrigin if set
    (a staging test sets its own), else this page when it is served over https, else the public site. */
+/* H2: a report reference that will not collide with another visitor's (case_no is unique in the database). */
+function reportRef(){const a='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';const v=new Uint8Array(8);(crypto.getRandomValues?crypto.getRandomValues(v):v.forEach((_,i)=>v[i]=Math.random()*256));let s='';v.forEach(x=>s+=a[x%a.length]);return 'TM-'+s.slice(0,4)+'-'+s.slice(4)}
 const SHARE_DEFAULT='https://tamerrrabee-sketch.github.io/yalla-app/';
 function shareOrigin(){const c=(window.YALLA_CONFIG||{}).shareOrigin;const ok=u=>{try{const x=new URL(u);return x.protocol==='https:'&&!x.username&&!x.password}catch(_){return false}};
  if(c&&ok(c))return c.endsWith('/')?c:c+'/';if(location.protocol==='https:'&&ok(location.origin+location.pathname))return location.origin+location.pathname;return SHARE_DEFAULT}

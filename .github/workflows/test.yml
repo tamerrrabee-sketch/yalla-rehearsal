@@ -57,6 +57,7 @@ jobs:
           python tests/tools9_check.py
           python tests/repair_h7_check.py
           python tests/repair_h3_check.py
+          python tests/repair_h2_check.py
 
   load-script:
     # Phase 7 step 4: checks the k6 staging load-test script against a local mock (refuses production; books

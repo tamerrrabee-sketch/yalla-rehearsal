@@ -10,7 +10,7 @@ const emit = () => window.dispatchEvent(new Event('yalla-cloud'));
 const appReady = () => new Promise(res => (window.YallaApp ? res() : window.addEventListener('yalla-app-ready', res, { once: true })));
 const ar = () => window.YallaApp && window.YallaApp.state().lang === 'ar';
 const S0 = () => window.YallaApp.state();
-const inactiveJobs = new Set(['booking', 'cancel', 'sos', 'apply', 'care']);
+const inactiveJobs = new Set(['booking', 'cancel', 'sos', 'apply', 'care', 'report']);  // H2: reports are sent online with a visible result, never replayed
 // Old versions queued sensitive or time-critical work. Do not transmit it on upgrade.
 try {
   const jobs = JSON.parse(localStorage.getItem(OUTBOX) || '[]');
@@ -33,7 +33,7 @@ YC.freeTimes = async pid => {
   if (sl.error || sv.error) throw sl.error || sv.error;
   return { slots: sl.data || [], services: sv.data || [] };
 };
-Object.assign(YC, { renewCode: async () => null, logError: () => {}, saveCare: noop, cancelBooking: noop, saveReview: noop, saveApplication: noop, saveBooking: noop, saveReport: noop, sendSOS: noop, saveProfile: noop, signIn: noop, signUp: noop, signOut: noop });
+Object.assign(YC, { renewCode: async () => null, logError: () => {}, saveCare: noop, cancelBooking: noop, saveReview: noop, saveApplication: noop, saveBooking: noop, saveReport: noop, sendReport: async () => ({ ok: false, code: 'not_connected' }), sendSOS: noop, saveProfile: noop, signIn: noop, signUp: noop, signOut: noop });
 
 if (!(cfg.supabaseUrl && cfg.supabaseAnonKey && !cfg.supabaseUrl.includes('YOUR-'))) sbReady(null);
 else {
@@ -111,10 +111,6 @@ else {
     if (!row?.booking_id || typeof row.status !== 'string') return { ok: false, code: 'unknown' };
     return { ok: true, id: row.booking_id, code: row.start_code || '', total: row.total_egp, status: row.status };
   }
-  async function insertReport(r, cloudBookingId) {
-    const { error } = await sb.from('reports').insert({ case_no: r.id, type: r.type, details: r.text || '', booking_id: cloudBookingId || null });
-    if (error) throw error;
-  }
   async function insertSOS(pos, booking) {
     const { error } = await sb.from('sos_events').insert({
       lat: pos ? pos.coords.latitude : null, lng: pos ? pos.coords.longitude : null,
@@ -127,11 +123,7 @@ else {
   async function run(job) {
     if (!(await ensureUser())) throw new Error('no user');
     const S = window.YallaApp.state();
-    if (job.t === 'report') {
-      const r = S.reports.find(x => x.id === job.id); if (!r || r.synced) return;
-      const b = r.booking ? S.bookings.find(x => x.id === r.booking) : null;
-      await insertReport(r, b && b.cloudId); r.synced = true; window.YallaApp.save();
-    } else if (job.t === 'review') {
+    if (job.t === 'review') {
       // only for the visitor's own completed booking, once (checked by the server)
       if (!job.data.booking_id) return;
       const { error } = await sb.rpc('submit_review', { p_booking: job.data.booking_id, p_stars: job.data.stars, p_comment: job.data.comment || null });
@@ -171,7 +163,23 @@ else {
     window.YallaApp.save();
     return insertBooking(b);
   });
-  YC.saveReport = r => enqueue({ t: 'report', id: r.id });
+  // H2: one online attempt with an authoritative answer. Received = the server returned the stored row, or the same
+  // reference is already stored for this account (an earlier attempt landed but its answer was lost).
+  YC.sendReport = r => onlineWrite(async user => {
+    if (r.owner && r.owner !== user.id) return { ok: false, code: 'account' };
+    if (!r.owner) { r.owner = user.id; window.YallaApp.save(); }
+    const b = r.booking ? S0().bookings.find(x => x.id === r.booking) : null;
+    const bookingId = b && b.cloudId && (!b.cloudOwner || b.cloudOwner === user.id) ? b.cloudId : null;
+    const { data, error } = await sb.from('reports').insert({ case_no: r.id, type: r.type, details: r.text || '', booking_id: bookingId })
+      .select('case_no,created_at').single();
+    if (!error && data && data.case_no === r.id) return { ok: true, at: data.created_at };
+    if (error && error.code === '23505') {
+      const q = await sb.from('reports').select('case_no,created_at').eq('case_no', r.id).maybeSingle();
+      if (!q.error && q.data) return { ok: true, at: q.data.created_at };
+    }
+    return { ok: false, code: error && /row-level security|permission denied/i.test(error.message || '') ? 'rejected' : 'unknown' };
+  });
+  YC.saveReport = () => Promise.resolve(false);   // no background reports any more (kept for older callers)
   YC.saveApplication = a => onlineWrite(async user => {
     const { error } = await sb.from('provider_applications').insert({ ...a, user_id: user.id });
     return error ? { ok: false, code: 'unknown' } : { ok: true };
