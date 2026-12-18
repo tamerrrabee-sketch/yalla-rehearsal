@@ -140,7 +140,7 @@ function loadTripData(){if(!S.profile.arrive)return;const ck='yalla-fc',now=Date
 const conv=n=>{const c=S.currency;if(c==='EGP')return '';const v=n*RATES[c];return '≈ '+SYM[c]+(v<10?v.toFixed(2):Math.round(v));};
 const demoTag=()=>`<span class="tag demo">${t('demo')}</span>`;
 function toast(msg,ms=2400){document.querySelectorAll('.toast').forEach(x=>x.remove());const d=document.createElement('div');d.className='toast';d.setAttribute('role','status');d.textContent=msg;document.body.appendChild(d);setTimeout(()=>d.remove(),ms)}
-function go(name,p={},push=true){if(push)stack.push(view);view={name,p};render();window.scrollTo(0,0)}
+function go(name,p={},push=true){LIVE.rsAsk=0;if(push)stack.push(view);view={name,p};render();window.scrollTo(0,0)}
 function back(){view=stack.pop()||{name:'home',p:{}};render()}
 function setLang(l){if(!LANGS[l])l='en';loadLang(l).then(()=>{S.lang=l;save();render()}).catch(()=>toast(t('error')))}
 // Phase 8 premium: desktop shell pieces (side-menu wordmark, skyline art, top-right bar). Hidden below 1024 px.
@@ -362,7 +362,9 @@ document.addEventListener('click',async e=>{const el=e.target.closest('[data-act
  case 'install':if(window.__bip){window.__bip.prompt();window.__bip.userChoice.finally(()=>{window.__bip=null;render()})}break;
  case 'acctIn':case 'acctUp':{const em=(document.getElementById('a-email')||{}).value||'',pw=(document.getElementById('a-pw')||{}).value||'';if(!window.YC)break;el.disabled=true;(a==='acctIn'?YC.signIn(em,pw):YC.signUp(em,pw)).then(r=>{toast(r.msg);render()});break}
  case 'acctOut':if(window.YC)YC.signOut().then(()=>render());break;
- case 'resetAll':try{localStorage.removeItem(KEY)}catch(_){}S=Object.assign(JSON.parse(JSON.stringify({lang:S.lang,onboarded:false,profile:{name:'',nationality:'DE',purpose:'ancient',who:'solo',budget:'mid',access:false,arrive:'',days:3,interests:['history','food']},currency:'EUR',itin:defaultItin,bookings:[],reports:[],visa:{},depart:{},care:{step:0,hospital:null}})));save();stack=[];view={name:'welcome',p:{}};render();toast(t('resetDone'));break;
+ case 'resetAll':{if(!LIVE.rsAsk){LIVE.rsAsk=1;render();setTimeout(()=>{const b=document.querySelector('[data-act=resetAll]');if(b)b.focus()},0);break}LIVE.rsAsk=0;
+  // H1: queued sends go with the rest; the sign-in is kept and the visitor is told which
+  const cl=window.YC&&YC.clearLocal?YC.clearLocal():{};try{localStorage.removeItem(KEY);localStorage.removeItem('yalla-outbox')}catch(_){}LIVE.undoDoc=null;LIVE.shared=null;S=Object.assign(JSON.parse(JSON.stringify({lang:S.lang,onboarded:false,profile:{name:'',nationality:'DE',purpose:'ancient',who:'solo',budget:'mid',access:false,arrive:'',days:3,interests:['history','food']},currency:'EUR',itin:defaultItin,bookings:[],reports:[],visa:{},depart:{},care:{step:0,hospital:null}})));save();stack=[];view={name:'welcome',p:{}};render();toast(cl.signedIn?t('rs9DoneAcct',{e:cl.email}):cl.guest?t('rs9DoneGuest'):t('rs9DoneOff'));break}
  }
 });
 document.addEventListener('change',e=>{const el=e.target;if(el.matches('[data-act=visaChk]')){S.visa[el.dataset.k]=el.checked;save()}if(el.matches('[data-act=dep]')){S.depart[el.dataset.k]=el.checked;save()}});
@@ -854,7 +856,7 @@ document.addEventListener('click',e=>{const el=e.target.closest('[data-act]');if
  case 'xClr':{const k=d.k;if(view.p.clr!==k){view.p.clr=k;render();break}S[k]=k==='spend'?[]:{};view.p.clr=null;save();toast(t('cleared'));render();break}
  case 'xPinSet':{const v=(document.getElementById('pin-new')||{}).value||'';if(!/^\d{4}$/.test(v)){toast(t('pinNew'));break}sha(v).then(h=>{S.pinHash=h;save();toast(t('pinOn'));render()});break}
  case 'xPinOff':delete S.pinHash;save();render();break;
- case 'xPinReset':{if(!LIVE.pinRs){LIVE.pinRs=1;el.textContent=t('clrSure');break}try{localStorage.removeItem(KEY)}catch(_){}location.reload();break}
+ case 'xPinReset':{if(!LIVE.pinRs){LIVE.pinRs=1;el.textContent=t('clrSure');break}try{if(window.YC&&YC.clearLocal)YC.clearLocal();localStorage.removeItem(KEY);localStorage.removeItem('yalla-outbox')}catch(_){}location.reload();break}
  }});
 document.addEventListener('input',e=>{const el=e.target;if(!el)return;
  if(el.id==='day-name'){S.dayNames[el.dataset.d]=el.value.slice(0,40);clearTimeout(TM.dn);TM.dn=setTimeout(save,500)}

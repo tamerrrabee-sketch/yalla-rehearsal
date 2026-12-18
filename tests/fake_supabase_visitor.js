@@ -2,7 +2,7 @@
 // window.__fake controls it: user (current session user), mode for report inserts
 // ('ok' | 'fail' | 'lost' | 'slow' | 'rls'), and records every call in calls / rows.
 const F = (window.__fake = window.__fake || {});
-F.user = F.user || { id: 'u-visitor-a', is_anonymous: true };
+if (!('user' in F)) F.user = { id: 'u-visitor-a', is_anonymous: true };
 F.mode = F.mode || 'ok'; F.calls = F.calls || []; F.rows = F.rows || { reports: [] };
 const wait = ms => new Promise(r => setTimeout(r, ms));
 function chain(table) {
@@ -18,6 +18,12 @@ function chain(table) {
   async function exec() {
     const uid = F.user && F.user.id;
     F.calls.push({ table, op, payload, filters: { ...filters }, uid });
+    if (table === 'profiles' && op === 'upsert') {   // H1: profile writes, own row only (RLS: id must be the caller)
+      if (F.gate) await F.gate;
+      if (F.netDown) throw new TypeError('Failed to fetch');
+      if (!uid || payload.id !== uid) return { data: null, error: { message: 'new row violates row-level security policy for table "profiles"', code: '42501' } };
+      (F.rows.profiles = F.rows.profiles || []).push({ ...payload, by: uid }); return { data: null, error: null };
+    }
     if (table !== 'reports') return { data: maybe ? null : [], error: null };
     const rows = F.rows.reports;
     if (op === 'insert') {
@@ -39,19 +45,33 @@ function chain(table) {
   }
   return api;
 }
+// H1 identity fixtures: F.accounts maps email -> user for signInWithPassword; signOut drops the session and the next
+// signInAnonymously makes a fresh guest; updateUser upgrades the guest in place (same id). F.gate (a promise) holds
+// writes open so a test can switch accounts in the middle of a send.
+F.cbs = F.cbs || []; F.guestN = F.guestN || 0;
+const fire = ev => F.cbs.forEach(cb => { try { cb(ev, F.user ? { user: F.user } : null); } catch (_) {} });
 export function createClient() {
   const ch = { on() { return ch; }, subscribe() { return ch; }, unsubscribe() {} };
   return {
     auth: {
       getSession: async () => ({ data: { session: F.user ? { user: F.user } : null } }),
       getUser: async () => ({ data: { user: F.user } }),
-      signInAnonymously: async () => ({ data: { user: F.user }, error: null }),
-      onAuthStateChange: () => ({ data: { subscription: { unsubscribe() {} } } }),
-      signOut: async () => ({ error: null }), updateUser: async () => ({ error: null }),
-      signUp: async () => ({ error: null }), signInWithPassword: async () => ({ error: null })
+      signInAnonymously: async () => { if (F.netDown) return { data: null, error: { message: 'Failed to fetch' } };
+        if (!F.user) { F.guestN += 1; F.user = { id: 'u-guest-' + F.guestN, is_anonymous: true }; fire('SIGNED_IN'); }
+        return { data: { user: F.user }, error: null }; },
+      onAuthStateChange: cb => { F.cbs.push(cb); return { data: { subscription: { unsubscribe() {} } } }; },
+      signOut: async () => { F.user = null; fire('SIGNED_OUT'); return { error: null }; },
+      updateUser: async a => { if (F.user) F.user = { ...F.user, email: a.email, is_anonymous: false }; fire('USER_UPDATED'); return { data: { user: F.user }, error: null }; },
+      signUp: async () => ({ error: null }),
+      signInWithPassword: async ({ email }) => { const u = (F.accounts || {})[email]; if (!u) return { error: { message: 'Invalid login credentials' } };
+        F.user = u; fire('SIGNED_IN'); return { data: { user: u }, error: null }; }
     },
     from: chain,
-    rpc: async name => { F.calls.push({ rpc: name }); return { data: null, error: null }; },
+    rpc: async (name, args) => { const uid = F.user && F.user.id; if (F.gate) await F.gate; F.calls.push({ rpc: name, args, uid });
+      if (name === 'submit_review') { if (F.netDown) throw new TypeError('Failed to fetch');
+        const own = (F.ownBookings || {})[uid] || []; if (!own.includes(args.p_booking)) return { data: null, error: { message: 'not_your_booking', code: 'P0001' } };
+        (F.rows.reviews = F.rows.reviews || []).push({ ...args, by: uid }); }
+      return { data: null, error: null }; },
     channel: () => ch, removeChannel: () => {}
   };
 }

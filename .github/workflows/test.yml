@@ -55,6 +55,7 @@ jobs:
           python tests/premium8_check.py
           python tests/premium8b_check.py
           python tests/tools9_check.py
+          python tests/repair_h1_check.py
           python tests/repair_h7_check.py
           python tests/repair_h3_check.py
           python tests/repair_h2_check.py

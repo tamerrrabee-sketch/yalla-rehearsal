@@ -6,6 +6,9 @@ const YC = { enabled: false, user: null, ready: false };
 window.YC = YC;
 
 const OUTBOX = 'yalla-outbox';
+// H1: every queued job carries the account that made it (owner). A job is sent only while that same account is signed in.
+// NEXT = queued before this phone had any account (offline first start); only the guest account created next may adopt it.
+const NEXT = '@next';
 const emit = () => window.dispatchEvent(new Event('yalla-cloud'));
 const appReady = () => new Promise(res => (window.YallaApp ? res() : window.addEventListener('yalla-app-ready', res, { once: true })));
 const ar = () => window.YallaApp && window.YallaApp.state().lang === 'ar';
@@ -18,6 +21,21 @@ try {
     localStorage.setItem(OUTBOX, JSON.stringify(jobs.filter(j => !inactiveJobs.has(j?.t))));
   }
 } catch (_) { /* local storage is optional */ }
+// H1: jobs from versions before owners existed. A review is checked by the server (own completed booking only), so it is
+// bound to the account signed in on this phone now and the server refuses it for anyone else. A profile write is not:
+// it would copy one person's name and nationality into another account, so it is dropped (it is sent again from the
+// app the next time the profile is saved).
+try {
+  const jobs = JSON.parse(localStorage.getItem(OUTBOX) || '[]');
+  if (Array.isArray(jobs) && jobs.some(j => j && !('owner' in j))) {
+    let uid = null; try { uid = JSON.parse(localStorage.getItem('yalla-auth') || 'null')?.user?.id || null; } catch (_) {}
+    localStorage.setItem(OUTBOX, JSON.stringify(jobs.filter(j => j && ('owner' in j || (j.t === 'review' && uid)))
+      .map(j => ('owner' in j ? j : { ...j, owner: uid }))));
+  }
+} catch (_) { /* local storage is optional */ }
+// Clear this phone: queued sends go with the rest of the local data. The sign-in itself is kept (see the app's message).
+YC.clearLocal = () => { try { localStorage.removeItem(OUTBOX); } catch (_) {} const u = YC.user;
+  return { signedIn: !!u && !u.is_anonymous, guest: !!u && !!u.is_anonymous, email: (u && !u.is_anonymous && u.email) || '' }; };
 
 // Everything below is a no-op until the Supabase URL and anon key are set in config.js
 const noop = async () => ({ ok: false, msg: 'Cloud sync is not set up yet.' });
@@ -50,8 +68,15 @@ else {
   const outbox = {
     read() { try { const jobs = JSON.parse(localStorage.getItem(OUTBOX) || '[]'); return Array.isArray(jobs) ? jobs.filter(j => j && !inactiveJobs.has(j.t)) : []; } catch (_) { return []; } },
     write(a) { try { localStorage.setItem(OUTBOX, JSON.stringify(a)); } catch (_) {} },
-    push(job) { const a = this.read(); a.push(job); this.write(a); }
+    push(job) { const a = this.read(); a.push(job); this.write(a); },
+    take(fn) { const a = this.read(), keep = [], out = []; a.forEach(j => (fn(j) ? out : keep).push(j)); this.write(keep); return out; }
   };
+  // H1 fence: bumped on every account change. A send that started under one account stops before its next write
+  // once the account changes; the rest stay queued for the account that made them.
+  let epoch = 0;
+  const uidNow = () => (YC.user && YC.user.id) || null;
+  const adoptNext = uid => { const a = outbox.read(); if (a.some(j => j.owner === NEXT)) outbox.write(a.map(j => (j.owner === NEXT ? { ...j, owner: uid } : j))); };
+  const dropNext = () => { const a = outbox.read(); if (a.some(j => j.owner === NEXT)) outbox.write(a.filter(j => j.owner !== NEXT)); };
 
   // Bot protection (free Cloudflare Turnstile): an invisible check gives a one-time token for each sign-in.
   let tsLoad = null;
@@ -83,7 +108,7 @@ else {
       YC.user = null;
       const captchaToken = await captcha();
       const r = await sb.auth.signInAnonymously({ options: { captchaToken } }).catch(e => ({ error: e }));
-      if (!r.error && r.data && r.data.user) YC.user = r.data.user;
+      if (!r.error && r.data && r.data.user) { YC.user = r.data.user; adoptNext(YC.user.id); }   // first account on this phone
       return YC.user;
     })().finally(() => { userJob = null; });
     return userJob;
@@ -120,22 +145,29 @@ else {
     if (error) throw error;
   }
 
-  async function run(job) {
-    if (!(await ensureUser())) throw new Error('no user');
-    const S = window.YallaApp.state();
+  // A refusal from the database (a Postgres error code) is final: the job is dropped, never retried forever.
+  const finalErr = e => !!e && typeof e.code === 'string' && /^[0-9A-Z]{5}$/.test(e.code);
+  class Fenced extends Error {}
+  async function run(job, ep) {
+    // Sent only by the account that queued it, and only if no account change happened since this send began.
+    if (!job.owner || job.owner === NEXT || uidNow() !== job.owner || ep !== epoch) throw new Fenced('other account');
     if (job.t === 'review') {
       // only for the visitor's own completed booking, once (checked by the server)
       if (!job.data.booking_id) return;
       const { error } = await sb.rpc('submit_review', { p_booking: job.data.booking_id, p_stars: job.data.stars, p_comment: job.data.comment || null });
       if (error) throw error;
     } else if (job.t === 'profile') {
-      const { error } = await sb.from('profiles').upsert({ id: YC.user.id, ...job.data });
+      const { error } = await sb.from('profiles').upsert({ id: job.owner, ...job.data });
       if (error) throw error;
     }
   }
   async function enqueue(job) {
-    try { await run(job); emit(); return true; }
-    catch (e) { outbox.push(job); return false; }
+    const ep = epoch;
+    const u = navigator.onLine ? await ensureUser().catch(() => null) : uidNow() && YC.user;
+    if (ep !== epoch) return false;   // the account changed while this was being prepared: do not send or queue it
+    job.owner = (u && u.id) || (YC.user && YC.user.id) || NEXT;
+    try { await run(job, ep); emit(); return true; }
+    catch (e) { if (!finalErr(e)) outbox.push(job); return false; }
   }
   let flushJob;
   function flush() {
@@ -143,9 +175,13 @@ else {
     return flushJob;
   }
   async function flushOnce() {
-    const jobs = outbox.read(); if (!jobs.length || !navigator.onLine) return;
-    outbox.write([]);
-    for (const j of jobs) { try { await run(j); } catch (_) { outbox.push(j); } }
+    if (!navigator.onLine || !(await ensureUser().catch(() => null))) return;
+    const ep = epoch, uid = uidNow();
+    const mine = outbox.take(j => j.owner === uid);   // other accounts' jobs are never touched
+    for (let i = 0; i < mine.length; i++) {
+      if (ep !== epoch || uidNow() !== uid) { mine.slice(i).forEach(j => outbox.push(j)); break; }
+      try { await run(mine[i], ep); } catch (e) { if (!finalErr(e)) outbox.push(mine[i]); }
+    }
     emit();
   }
 
@@ -227,10 +263,13 @@ else {
   YC.signIn = async (email, password) => {
     const r = await sb.auth.signInWithPassword({ email, password, options: { captchaToken: await captcha() } });
     if (r.error) return { ok: false, msg: r.error.message };
+    epoch++; dropNext();   // jobs queued before any account belong to whoever used the phone then, not to this account
+    if (r.data && r.data.user) YC.user = r.data.user;
     await pullBookings();
+    flush().catch(() => {});   // this account's own queued items, if any were left from an earlier visit
     return { ok: true, msg: msg('Signed in.', 'تم تسجيل الدخول.') };
   };
-  YC.signOut = async () => { await sb.auth.signOut(); YC.user = null; await ensureUser(); emit(); };
+  YC.signOut = async () => { epoch++; dropNext(); await sb.auth.signOut(); YC.user = null; await ensureUser(); emit(); };
 
   // ---- journal backup (Phase 6, table journal_entries: own rows only, confirmed non-guest accounts; D-019) ----
   // Each returns { ok, ... }; the database refuses guests and unconfirmed accounts whatever the app sends.
@@ -420,7 +459,7 @@ else {
       svc: { en: p.service_en, ar: p.service_ar || p.service_en }, bio: { en: p.bio_en || '', ar: p.bio_ar || p.bio_en || '' } })));
   }
 
-  sb.auth.onAuthStateChange((_e, session) => { const old = YC.user && YC.user.id; YC.user = session ? session.user : null; if (YC.user?.id !== old) { if (liveCh) { sb.removeChannel(liveCh); liveCh = null; } liveBookings(); } emit(); });
+  sb.auth.onAuthStateChange((_e, session) => { const old = YC.user && YC.user.id; YC.user = session ? session.user : null; if (YC.user?.id !== old) { if (old) epoch++;   /* a switch away from an account; a first sign-in on this phone is not */ if (liveCh) { sb.removeChannel(liveCh); liveCh = null; } liveBookings(); } emit(); });
   window.addEventListener('online', flush);
 
   await appReady();
