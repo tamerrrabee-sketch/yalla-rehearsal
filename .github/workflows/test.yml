@@ -62,6 +62,7 @@ jobs:
           python tests/repair_h7_share_check.py
           python tests/repair_h8a_check.py
           python tests/repair_h8b_check.py
+          python tests/repair_h6_startup_check.py
           python tests/repair_h3_check.py
           python tests/repair_h3_locale_check.py
           python tests/repair_h2_check.py
