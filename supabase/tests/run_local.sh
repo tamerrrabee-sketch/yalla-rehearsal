@@ -38,9 +38,12 @@ echo "== tests"; $P -d $DB -f supabase/tests/phase1_security_test.sql 2>&1 | gre
 $P -d $DB -f supabase/tests/sos_dispatch_status_test.sql
 $P -d $DB -f supabase/tests/sos_alert_state_test.sql 2>&1 | grep -E "PASSED|ERROR"
 echo "== populated SOS history upgrade (retest H3)"; bash supabase/tests/sos_history_upgrade.sh
+echo "== populated chat reference rollback (sprint 4)"; bash supabase/tests/chat_identity_rollback.sh
 echo "== fresh DB: migrate, roll back, migrate again, test"; setup
 migrate
-echo "== rollback (newest first)"; for f in $(ls supabase/rollbacks/*.down.sql | sort -r); do $P -d $DB -f "$f"; done
+# the chat-reference removal refuses without explicit confirmation (it is not an app rollback); the full rollback test confirms it
+RM="-c yalla.chat_identity_removal=archive-and-remove"
+echo "== rollback (newest first)"; for f in $(ls supabase/rollbacks/*.down.sql | sort -r); do PGOPTIONS="$RM" $P -d $DB -f "$f"; done
 $P -d $DB -Atc "select 'after rollback: providers.login_email for ahmed=' || coalesce((select login_email from public.providers where id='ahmed'),'NULL')"
 echo "== re-apply after rollback"; migrate
 echo "== tests again"; $P -d $DB -f supabase/tests/phase1_security_test.sql 2>&1 | grep -E "PASSED|ERROR"; $P -d $DB -f supabase/tests/phase1b_test.sql 2>&1 | grep -E "PASSED|ERROR"; $P -d $DB -f supabase/tests/phase4_services_test.sql 2>&1 | grep -E "PASSED|ERROR"; $P -d $DB -f supabase/tests/phase4_slots_test.sql 2>&1 | grep -E "PASSED|ERROR"; bash supabase/tests/phase4_slots_race.sh "$DB"; $P -d $DB -f supabase/tests/phase4_documents_test.sql 2>&1 | grep -E "PASSED|ERROR"; $P -d $DB -f supabase/tests/phase4_approval_test.sql 2>&1 | grep -E "PASSED|ERROR"; $P -d $DB -f supabase/tests/phase4_commission_test.sql 2>&1 | grep -E "PASSED|ERROR"; $P -d $DB -f supabase/tests/phase4_kinds_test.sql 2>&1 | grep -E "PASSED|ERROR"; $P -d $DB -f supabase/tests/phase6_loyalty_test.sql 2>&1 | grep -E "PASSED|ERROR"; $P -d $DB -f supabase/tests/phase6_journal_test.sql 2>&1 | grep -E "PASSED|ERROR"; $P -d $DB -f supabase/tests/phase6_tips_test.sql 2>&1 | grep -E "PASSED|ERROR"; $P -d $DB -f supabase/tests/phase6_loyalty_team_test.sql 2>&1 | grep -E "PASSED|ERROR"; $P -d $DB -f supabase/tests/phase7_delete_test.sql 2>&1 | grep -E "PASSED|ERROR"; $P -d $DB -f supabase/tests/phase10_ratings_test.sql 2>&1 | grep -E "PASSED|ERROR"; $P -d $DB -f supabase/tests/phase10_chat_test.sql 2>&1 | grep -E "PASSED|ERROR"; $P -d $DB -f supabase/tests/chat_client_ids_test.sql 2>&1 | grep -E "PASSED|ERROR"; $P -d $DB -f supabase/tests/phase11_test.sql 2>&1 | grep -E "PASSED|ERROR"
@@ -48,6 +51,6 @@ $P -d $DB -f supabase/tests/sos_dispatch_status_test.sql
 $P -d $DB -f supabase/tests/sos_alert_state_test.sql 2>&1 | grep -E "PASSED|ERROR"
 echo "== fresh DB: migrate, roll back only the newest migration, earlier tests still pass"; setup
 migrate
-$P -d $DB -f "$(ls supabase/rollbacks/*.down.sql | sort | tail -1)"
+PGOPTIONS="$RM" $P -d $DB -f "$(ls supabase/rollbacks/*.down.sql | sort | tail -1)"
 $P -d $DB -f supabase/tests/phase1_security_test.sql 2>&1 | grep -E "PASSED|ERROR"; $P -d $DB -f supabase/tests/phase1b_test.sql 2>&1 | grep -E "PASSED|ERROR"; $P -d $DB -f supabase/tests/phase4_services_test.sql 2>&1 | grep -E "PASSED|ERROR"; $P -d $DB -f supabase/tests/phase4_slots_test.sql 2>&1 | grep -E "PASSED|ERROR"; bash supabase/tests/phase4_slots_race.sh "$DB"; $P -d $DB -f supabase/tests/phase4_documents_test.sql 2>&1 | grep -E "PASSED|ERROR"; $P -d $DB -f supabase/tests/phase4_approval_test.sql 2>&1 | grep -E "PASSED|ERROR"; $P -d $DB -f supabase/tests/phase4_commission_test.sql 2>&1 | grep -E "PASSED|ERROR"; $P -d $DB -f supabase/tests/phase4_kinds_test.sql 2>&1 | grep -E "PASSED|ERROR"; $P -d $DB -f supabase/tests/phase6_loyalty_test.sql 2>&1 | grep -E "PASSED|ERROR"; $P -d $DB -f supabase/tests/phase6_journal_test.sql 2>&1 | grep -E "PASSED|ERROR"; $P -d $DB -f supabase/tests/phase6_tips_test.sql 2>&1 | grep -E "PASSED|ERROR"; $P -d $DB -f supabase/tests/phase6_loyalty_team_test.sql 2>&1 | grep -E "PASSED|ERROR"
 echo DONE

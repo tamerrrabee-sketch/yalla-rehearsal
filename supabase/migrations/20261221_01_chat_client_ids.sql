@@ -10,10 +10,66 @@
 --   my_message_status(p_client_id)                    'ok:<id>' if this visitor's message with that reference exists, else 'missing'
 --   team_reply_status(p_user, p_client_id)            the same for a team reply in a thread (admins only)
 -- The two-argument functions stay as they are for older app versions.
--- Rollback: supabase/rollbacks/20261221_01_chat_client_ids.down.sql
+-- ROLLBACK (sprint 4): the supported rollback is the APP ONLY (older UI against this schema): the schema is additive
+-- and the two-argument functions are unchanged, so an older app works as before and every stored reference is kept.
+-- supabase/rollbacks/20261221_01_chat_client_ids.down.sql is NOT an app rollback: it refuses to run unless explicitly
+-- confirmed, and then first archives every reference (identity ledger below) so that re-applying this file restores
+-- them and verifies the restore by count and checksum. If references were ever lost without that archive, the ledger
+-- says 'lost' and the status functions answer 'unknown' (never 'missing') for any reference they cannot find, so no
+-- client treats a lost identity as proof that a message was never stored.
+-- Staging plan: docs/CHAT_MIGRATION_RUNBOOK.md (transaction, locks, ledger/checksum checks, PostgREST discovery).
 
-alter table public.support_messages add column if not exists client_id uuid;
+begin;
+set local lock_timeout = '5s';        -- never queue behind long transactions while holding up chat traffic
+set local statement_timeout = '120s';
+
+-- Identity ledger: survives any removal of the feature. Only the owner and security-definer functions touch it.
+create table if not exists public.chat_client_id_archive (
+  message_id bigint primary key, thread_user uuid not null, sender text not null, client_id uuid not null,
+  archived_at timestamptz not null default now());
+create table if not exists public.chat_identity_state (
+  id int primary key default 1 check (id = 1),
+  state text not null check (state in ('intact', 'removed', 'lost')),
+  archived int, archived_sum text, restored int, restored_sum text, at timestamptz not null default now());
+alter table public.chat_client_id_archive enable row level security;
+alter table public.chat_identity_state enable row level security;
+revoke all on public.chat_client_id_archive, public.chat_identity_state from public, anon, authenticated;
+
+do $mig$
+declare had_col boolean; st public.chat_identity_state%rowtype; n_arch int; sum_arch text; n_rest int;
+begin
+  had_col := exists (select 1 from information_schema.columns where table_schema = 'public' and table_name = 'support_messages' and column_name = 'client_id');
+  select * into st from public.chat_identity_state where id = 1;
+  if not had_col then
+    alter table public.support_messages add column client_id uuid;
+  end if;
+  -- restore references archived by the guarded removal (only onto the same message, thread and sender)
+  update public.support_messages m set client_id = a.client_id
+    from public.chat_client_id_archive a
+    where m.id = a.message_id and m.thread_user = a.thread_user and m.sender = a.sender and m.client_id is null;
+  if st.id is null then
+    -- first install: if the column already existed (installed before this ledger), references are intact
+    insert into public.chat_identity_state (state) values ('intact');
+  elsif st.state = 'removed' or not had_col then
+    -- verify the ledger is untouched since the removal (count and checksum of the whole archive) and that every archived
+    -- reference whose message still exists is back on that message (messages deleted since then cannot be duplicated)
+    select count(*), coalesce(md5(string_agg(a.message_id || ':' || a.client_id, ',' order by a.message_id)), '')
+      into n_arch, sum_arch from public.chat_client_id_archive a;
+    select count(*) into n_rest from public.chat_client_id_archive a join public.support_messages m on m.id = a.message_id
+      where m.client_id is distinct from a.client_id;   -- references NOT restored
+    update public.chat_identity_state set
+      state = case when st.state = 'removed' and n_arch = coalesce(st.archived, -1) and sum_arch = coalesce(st.archived_sum, '') and n_rest = 0 then 'intact' else 'lost' end,
+      restored = n_arch - n_rest, restored_sum = sum_arch, at = now()
+      where id = 1;
+  end if;
+end $mig$;
+
 create unique index if not exists support_messages_client on public.support_messages (thread_user, client_id) where client_id is not null;
+
+-- 'intact' unless the ledger says references were lost
+create or replace function public.chat_ids_intact() returns boolean language sql stable security definer set search_path = public as $$
+  select coalesce((select state = 'intact' from public.chat_identity_state where id = 1), false) $$;
+revoke all on function public.chat_ids_intact() from public, anon, authenticated;
 
 create or replace function public.send_team_message(p_body text, p_topic text, p_client_id uuid) returns text
 language plpgsql security definer set search_path = public, extensions as $$
@@ -79,7 +135,8 @@ declare v_id bigint;
 begin
   if auth.uid() is null then return 'sign_in_required'; end if;
   select id into v_id from public.support_messages where thread_user = auth.uid() and client_id = p_client_id and sender = 'visitor';
-  return coalesce('ok:' || v_id, 'missing');
+  if v_id is not null then return 'ok:' || v_id; end if;
+  return case when public.chat_ids_intact() then 'missing' else 'unknown' end;   -- a lost identity is never 'missing'
 end $$;
 revoke all on function public.my_message_status(uuid) from public, anon;
 grant execute on function public.my_message_status(uuid) to authenticated;
@@ -90,7 +147,12 @@ declare v_id bigint;
 begin
   if not public.is_admin() then return 'forbidden'; end if;
   select id into v_id from public.support_messages where thread_user = p_user and client_id = p_client_id and sender = 'team';
-  return coalesce('ok:' || v_id, 'missing');
+  if v_id is not null then return 'ok:' || v_id; end if;
+  return case when public.chat_ids_intact() then 'missing' else 'unknown' end;
 end $$;
 revoke all on function public.team_reply_status(uuid, uuid) from public, anon;
 grant execute on function public.team_reply_status(uuid, uuid) to authenticated;
+
+insert into public.schema_migrations (version) values ('20261221_01_chat_client_ids') on conflict do nothing;
+commit;
+notify pgrst, 'reload schema';   -- let PostgREST discover the new functions (see the runbook for the discovery check)
