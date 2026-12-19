@@ -756,8 +756,14 @@ function reportRef(){const a='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';const v=new Uint
 // origins, bases with a query/fragment/credentials, and an invalid configured value give null: sharing then says it is
 // not set up instead of producing a link another phone cannot open.
 const MAXDAYS=30;   // the most days a plan link carries; longer plans are refused before sharing, never cut
-function publicHttps(u){try{const x=new URL(u);if(x.protocol!=='https:'||x.username||x.password||x.search||x.hash)return null;const h=x.hostname.replace(/^\[|\]$/g,'');
- if(h==='localhost'||h.endsWith('.localhost')||h.endsWith('.local')||h==='::1'||/^127\./.test(h)||/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.)/.test(h)||!h.includes('.'))return null;return x}catch(_){return null}}
+// Retest 2: a public share base is an https name a phone can reach. Every IP literal (0.0.0.0, ::, private, shared,
+// documentation, multicast... and also public ones, which cannot carry the app's certificate) and every special-use
+// or internal name (localhost, .local, .test, .invalid, .example, .internal, .home.arpa, single labels...) is refused.
+const NONPUBLIC_TLD=new Set(['localhost','local','test','invalid','example','internal','intranet','lan','home','corp','private','arpa','onion','localdomain']);
+function publicHttps(u){try{const x=new URL(u);if(x.protocol!=='https:'||x.username||x.password||x.search||x.hash)return null;
+ const h=x.hostname.replace(/\.$/,'').toLowerCase();if(!h||h.startsWith('[')||/^[\d.]+$/.test(h)||/^0x/i.test(h))return null;   // IPv6 / IPv4 literals (the URL parser normalises other spellings)
+ const parts=h.split('.'),tld=parts[parts.length-1];if(parts.length<2||parts.some(p=>!p)||NONPUBLIC_TLD.has(tld)||!/^([a-z]{2,63}|xn--[a-z0-9-]{2,59})$/.test(tld))return null;
+ return x}catch(_){return null}}
 function shareOrigin(){const c=(window.YALLA_CONFIG||{}).shareOrigin;
  if(c!=null){const x=publicHttps(String(c));return x?x.origin+(x.pathname.endsWith('/')?x.pathname:x.pathname+'/'):null}   // configured: use it or nothing
  if(window.Capacitor)return null;const x=publicHttps(location.href.split('#')[0].split('?')[0]);return x?x.origin+x.pathname.replace(/[^/]*$/,''):null}

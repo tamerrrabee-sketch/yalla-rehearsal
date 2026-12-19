@@ -1,10 +1,10 @@
 """H7 regression: the plan QR is made on the phone. Opening the QR screen makes no outside request; after "Show QR code"
 the code decodes (OpenCV) to the expected share link, also with the network off; copy/share failures are reported;
-empty and long plans are handled. Test-only share origin https://staging.yalla.test/app/ is served through config.js."""
+empty and long plans are handled. Test-only share origin https://staging.yalla-app.example.org/app/ is served through config.js."""
 import asyncio, base64, os, sys, numpy as np, cv2
 from playwright.async_api import async_playwright
 BASE = os.environ.get('BASE', 'http://localhost:8765/')
-ORIGIN = 'https://staging.yalla.test/app/'
+ORIGIN = 'https://staging.yalla-app.example.org/app/'
 FAILS = []
 def check(ok, msg):
     if not ok: FAILS.append(msg)

@@ -8,7 +8,7 @@
 import asyncio, json, os, sys, urllib.parse
 from playwright.async_api import async_playwright
 BASE = os.environ.get('BASE', 'http://localhost:8765/')
-ORIGIN = 'https://staging.yalla.test/app/'
+ORIGIN = 'https://staging.yalla-app.example.org/app/'   # a public-style name (.test is special-use and now refused)
 FAILS = []
 def check(ok, msg):
     if not ok: FAILS.append(msg)
@@ -67,7 +67,14 @@ async def main():
         check('2 stop(s)' in t, f'unreadable stops counted in the preview ({t[:140]!r})')
         # share base validation
         cases = [(ORIGIN, ORIGIN), ('https://yalla.example.org/app', 'https://yalla.example.org/app/'), ('https://yalla.example.org/?x=1', None), ('https://yalla.example.org/#frag', None),
-                 ('http://yalla.example.org/', None), ('https://localhost/app/', None), ('https://192.168.1.5/', None), ('not a url', None)]
+                 ('http://yalla.example.org/', None), ('https://localhost/app/', None), ('https://192.168.1.5/', None), ('not a url', None),
+                 # retest 2: unspecified and other non-public addresses and names
+                 ('https://0.0.0.0/', None), ('https://0/', None), ('https://[::]/', None), ('https://[::1]/', None), ('https://[::ffff:0.0.0.0]/', None),
+                 ('https://127.0.0.2/', None), ('https://0x7f.1/', None), ('https://100.64.0.1/', None), ('https://169.254.1.1/', None), ('https://224.0.0.1/', None),
+                 ('https://255.255.255.255/', None), ('https://[fe80::1]/', None), ('https://[fd00::1]/', None), ('https://[2001:db8::1]/', None), ('https://1.1.1.1/', None),
+                 ('https://staging.yalla.test/app/', None), ('https://app.local/', None), ('https://app.internal/', None), ('https://router.home.arpa/', None),
+                 ('https://yalla.invalid/', None), ('https://intranet/', None), ('https://yalla.localhost/', None),
+                 ('https://tamerrrabee-sketch.github.io/yalla-app/', 'https://tamerrrabee-sketch.github.io/yalla-app/')]
         for cfg, want in cases:
             got = await pg.evaluate(f"(()=>{{window.YALLA_CONFIG.shareOrigin={json.dumps(cfg)};return YallaApp.shareOrigin()}})()")
             check(got == want, f'share base {cfg!r} -> {got!r} (want {want!r})')
@@ -80,7 +87,7 @@ async def main():
         await ctx.close(); await b.close()
     if FAILS:
         print('H7 SHARE CHECK FAILED:'); [print(' -', f) for f in FAILS]; sys.exit(1)
-    print('H7 share OK: 30-day exact round trip in a fresh tab; 31 days refused before sharing and on receipt; unreadable stops counted; share base validated (config, slash, query/fragment/http/local/private/invalid, native, missing)')
+    print('H7 share OK: 30-day exact round trip in a fresh tab; 31 days refused before sharing and on receipt; unreadable stops counted; share base validated (config, slash, query/fragment/http, every IP literal incl. 0.0.0.0 and ::, special-use names, canonical base, native, missing)')
 def _run():
     try: asyncio.run(main())
     except SystemExit: raise
