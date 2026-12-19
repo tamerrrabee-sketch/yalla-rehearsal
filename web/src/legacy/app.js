@@ -140,8 +140,18 @@ function loadTripData(){if(!S.profile.arrive)return;const ck='yalla-fc',now=Date
 const conv=n=>{const c=S.currency;if(c==='EGP')return '';const v=n*RATES[c];return '≈ '+SYM[c]+(v<10?v.toFixed(2):Math.round(v));};
 const demoTag=()=>`<span class="tag demo">${t('demo')}</span>`;
 function toast(msg,ms=2400){document.querySelectorAll('.toast').forEach(x=>x.remove());const d=document.createElement('div');d.className='toast';d.setAttribute('role','status');d.textContent=msg;document.body.appendChild(d);setTimeout(()=>d.remove(),ms)}
-function go(name,p={},push=true){LIVE.rsAsk=0;if(push)stack.push(view);view={name,p};render();window.scrollTo(0,0)}
-function back(){view=stack.pop()||{name:'home',p:{}};render()}
+function go(name,p={},push=true){LIVE.rsAsk=0;if(push)stack.push(view);view={name,p};hPush();render();window.scrollTo(0,0)}
+function back(){if(history.state&&history.state.yh&&history.state.prev){history.back();return}view=stack.pop()||{name:'home',p:{}};render()}
+// P2 history: every screen change is a browser history entry, so the phone's Back/Forward move inside the app.
+// Each entry holds a copy of the screen and the in-app stack; screens set without go() replace the current entry.
+let hSeq=Date.now();
+function hSnap(){try{return structuredClone({v:view,s:stack})}catch(_){return {v:{name:view.name,p:{}},s:stack.map(x=>({name:x.name,p:{}}))}}}
+function hPush(){try{history.pushState({yh:++hSeq,prev:true,...hSnap()},'')}catch(_){}}
+function hSync(){try{const st=history.state;if(!st||!st.yh||!st.v||st.v.name!==view.name)history.replaceState({yh:(st&&st.yh)||++hSeq,prev:!!(st&&st.prev),...hSnap()},'')}catch(_){}}
+if(typeof window!=='undefined')window.addEventListener('popstate',e=>{const st=e.state;if(!st||!st.yh||!st.v)return;
+ view=st.v;stack=Array.isArray(st.s)?st.s:[];
+ if(S.onboarded&&/^(welcome|ob\d|lang)$/.test(view.name)){view={name:'home',p:{}};stack=[]}   // never back into finished onboarding
+ LIVE.rsAsk=0;render();window.scrollTo(0,0)});
 function setLang(l){if(!LANGS[l])l='en';loadLang(l).then(()=>{S.lang=l;save();render()}).catch(()=>toast(t('error')))}
 // Phase 8 premium: desktop shell pieces (side-menu wordmark, skyline art, top-right bar). Hidden below 1024 px.
 const ANKH8='<svg class="nav-ankh" aria-hidden="true" viewBox="0 0 24 40" width="22" height="36" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><ellipse cx="12" cy="8" rx="6" ry="7"/><path d="M12 15v23M3 19h18"/></svg>';
@@ -189,7 +199,7 @@ function pg8Head(html){const v=view.name,k=PG8[v];if(!k||!/<main[^>]*>/.test(htm
  const h=`<section class="pg8" aria-labelledby="pg8t"><img src="photos/${k}.webp" alt="" width="900" height="600" decoding="async"><span class="pg8s" aria-hidden="true"></span><h2 class="pg8t" id="pg8t">${t('pg8_'+v)}</h2>${cr?`<span class="pg8c" dir="ltr">${cr}</span>`:''}</section>`;
  return html.replace(/<main[^>]*>/,m=>m+h)}
 function render(){
- if(!app.isConnected)return;
+ if(!app.isConnected)return;hSync();
  document.body.dataset.view=view.name;document.documentElement.lang=S.lang;document.documentElement.dir=S.lang==='ar'?'rtl':'ltr';
  const disclosure='[data-home-more],[data-help-group]';const opened=renderedView===view.name?[...app.querySelectorAll(disclosure)].map(el=>el.open):[];renderedView=view.name;
  const fn=V[view.name]||V.home;let html=pg8Head(fn());
@@ -264,7 +274,7 @@ document.addEventListener('click',async e=>{const el=e.target.closest('[data-act
  case 'lang':langSheet();break;
  case 'pickLang':{const o=el.closest('.overlay');if(o)o.remove();setLang(d.l);break}
  case 'go':go(d.v,{id:d.id});break;
- case 'nav':stack=[];view={name:d.v,p:{}};render();window.scrollTo(0,0);break;
+ case 'nav':stack=[];view={name:d.v,p:{}};hPush();render();window.scrollTo(0,0);break;
  case 'skipOb':S.onboarded=true;save();stack=[];view={name:'home',p:{}};render();break;
  case 'ob1next':{const P=S.profile;P.name=(document.getElementById('f-name').value||'').slice(0,30);P.nationality=document.getElementById('f-nat').value;P.arrive=document.getElementById('f-arr').value;P.days=Math.max(1,Math.min(30,+document.getElementById('f-days').value||3));S.currency=document.getElementById('f-cur').value;while(S.itin.length<Math.min(P.days,7))S.itin.push([]);save();go('ob2');break}
  case 'setP':S.profile[d.k]=d.v;save();render();break;
