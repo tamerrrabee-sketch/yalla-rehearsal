@@ -65,8 +65,14 @@ const dropDrafts = () => { try { Object.keys(sessionStorage).filter(k => k.start
 // thread still shows "Not confirmed" and only offers Check. It records the newest message id seen before sending, so
 // the check looks only at replies stored after that point. A reply sent while the tab reloaded counts as unconfirmed.
 const pKey = th => PEND + (STAFF || '?') + ':' + th;
-const getPend = th => { try { const v = JSON.parse(sessionStorage.getItem(pKey(th)) || 'null'); return v && typeof v.body === 'string' ? { ...v, state: 'unconfirmed' } : null; } catch (_) { return null; } };
-const putPend = (th, v) => { try { if (v) sessionStorage.setItem(pKey(th), JSON.stringify({ body: v.body, before: v.before, lastId: v.lastId, at: v.at })); else sessionStorage.removeItem(pKey(th)); } catch (_) {} };
+// Retest 3: the note (text + this attempt's own reference cid) is written and read back BEFORE the reply is sent; if
+// this tab cannot keep it, nothing is sent. Text is never proof of delivery: with migration 20261221_01 the server says
+// whether that exact attempt was stored and a retry reuses the same reference; without it ('legacy') the person decides.
+const getPend = th => { try { const v = JSON.parse(sessionStorage.getItem(pKey(th)) || 'null'); return v && typeof v.body === 'string' ? { ...v, cid: v.cid || null, legacy: !!v.legacy || !v.cid, state: v.manual ? 'manual' : 'unconfirmed' } : null; } catch (_) { return null; } };
+const putPend = (th, v) => { try { if (v) { const j = JSON.stringify({ body: v.body, cid: v.cid, legacy: !!v.legacy, manual: v.state === 'manual', at: v.at }); sessionStorage.setItem(pKey(th), j); return sessionStorage.getItem(pKey(th)) === j; } sessionStorage.removeItem(pKey(th)); return sessionStorage.getItem(pKey(th)) === null; } catch (_) { return false; } };
+const newCid = () => { try { if (crypto.randomUUID) return crypto.randomUUID(); } catch (_) {} const b = crypto.getRandomValues(new Uint8Array(16)); b[6] = (b[6] & 15) | 64; b[8] = (b[8] & 63) | 128; const h = [...b].map(x => x.toString(16).padStart(2, '0')).join(''); return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`; };
+let STAFF_IDS = null;   // does the backend take message references? null until an answer says so
+const noFn = code => /PGRST202|could not find the function/i.test(code);
 let chatGen = 0;   // every newChat() is a new generation: answers started for an older one never change the screen
 const newChat = open => ({ gen: ++chatGen, rseq: 0, open: open || null, rows: [], draft: open ? getDraft(open) : '', busy: false, msg: '', read: open ? 'loading' : null, readAt: 0, pend: open ? getPend(open) : null });
 let chat = newChat(null);
@@ -80,12 +86,25 @@ async function readThread() {
   if (!tt.error && Array.isArray(tt.data)) { c.rows = tt.data; c.read = 'ok'; c.readAt = Date.now(); return true; }
   c.read = isDenied(tt.error) ? 'denied' : 'fail'; return false;   // keep the rows already shown (if any)
 }
-const sameTeam = (rows, body) => rows.filter(m => m.sender === 'team' && String(m.body).trim() === body).length;
-const maxId = rows => rows.reduce((m, r) => Math.max(m, Number(r.id) || 0), 0);
-// Was this pending reply stored? Only team replies newer than the last message seen before sending count.
-const arrived = (rows, p) => (p.lastId ? rows.some(m => m.sender === 'team' && (Number(m.id) || 0) > p.lastId && String(m.body).trim() === p.body) : sameTeam(rows, p.body) > p.before);
 let alertMsg = ''; // Phase 11 alerts form status
 
+async function staffAttempt(c, th, body, cid, legacy) {
+  const p = { body, cid, legacy: !!legacy, at: Date.now(), state: 'sending' };
+  if (!putPend(th, p)) { c.msg = 'Not sent: this tab could not keep a recovery note for the reply (its storage refused), so nothing was sent. Your text is still in the box.'; render(); return; }
+  c.draft = body; putDraft(th, body); c.busy = true; c.pend = p; c.msg = 'Sending…'; render();
+  let code = 'error:no answer';
+  if (!p.legacy) { code = await rpcCode('team_reply', { p_user: th, p_body: body, p_client_id: cid }); if (noFn(code)) { STAFF_IDS = false; p.legacy = true; } else if (code.startsWith('ok:')) STAFF_IDS = true; }
+  if (p.legacy) code = await rpcCode('team_reply', { p_user: th, p_body: body });   // older backend: no reference (nothing ran on the first call)
+  // the outcome is stored with its thread even if the screen moved on, so a later visit shows the truth
+  const ok = code.startsWith('ok:'), unsure = !ok && uncertain(code);
+  if (ok) { putPend(th, null); putDraft(th, ''); } else if (!unsure) putPend(th, null); else { p.state = 'unconfirmed'; putPend(th, p); }
+  if (chat !== c) return;
+  c.busy = false;
+  if (ok) { c.pend = null; c.draft = ''; c.msg = 'Sent. The visitor sees it in the app.'; await readThread(); }
+  else if (unsure) { p.state = 'unconfirmed'; c.msg = 'No answer from the server. Check before sending again, so the visitor does not get it twice.'; }
+  else { c.pend = null; c.msg = 'Not sent: ' + code + '. Your text is still in the box.'; }
+  if (chat === c) { render(); const r = document.getElementById('msg-reply'); if (r) r.focus(); }
+}
 function captcha() {
   if (!cfg.turnstileSiteKey) return Promise.resolve(undefined);
   return new Promise(res => {
@@ -249,8 +268,9 @@ const VIEWS = {
       ${chatState()}
       <div class="thread">${chat.readAt ? (chat.rows.map(m => `<div class="tmsg ${m.sender}"><div dir="auto" style="white-space:pre-wrap">${esc(m.body)}</div><div class="xs muted">${m.sender === 'team' ? 'Team' + (m.team_member ? ' · ' + esc(m.team_member) : '') : 'Visitor'} · ${when(m.created_at)} · ${esc(TOPIC_NAME[m.topic] || m.topic)}</div></div>`).join('') || '<div class="empty">No messages in this conversation yet.</div>') : ''}
       ${chat.pend ? `<div class="tmsg team pend" aria-live="polite"><div dir="auto" style="white-space:pre-wrap">${esc(chat.pend.body)}</div><div class="xs muted">${chat.pend.state === 'sending' ? 'Sending…' : '<b>Not confirmed</b>: it may or may not have reached the visitor.'}</div></div>` : ''}</div>
+      ${chat.pend && chat.pend.state === 'manual' ? `<div class="stalebar" role="alert"><p>This server cannot say whether this exact reply was stored (it keeps no message reference yet). Look at the conversation above: is your reply there?</p><button class="btn sm" id="msg-mine">Yes, it is there</button> <button class="btn sec sm" id="msg-again">No, send it again</button></div>` : ''}
       <label class="f">Your reply<textarea id="msg-reply" rows="4" maxlength="1000" dir="auto">${esc(chat.draft)}</textarea></label>
-      <p>${chat.pend && chat.pend.state === 'unconfirmed' ? `<button class="btn" id="msg-check">Check, and send only if it is missing</button>` : `<button class="btn" id="msg-send" ${chat.busy || !chat.readAt ? 'disabled' : ''}>Send reply</button>`} <span id="msg-st" role="status">${esc(chat.msg || (!chat.readAt ? 'Send is available once this conversation has loaded.' : ''))}</span></p>`;
+      <p>${chat.pend && chat.pend.state === 'unconfirmed' ? `<button class="btn" id="msg-check">Check, and send only if it is missing</button>` : `<button class="btn" id="msg-send" ${chat.busy || !chat.readAt || chat.pend ? 'disabled' : ''}>Send reply</button>`} <span id="msg-st" role="status">${esc(chat.msg || (!chat.readAt ? 'Send is available once this conversation has loaded.' : ''))}</span></p>`;
     }
     return `<h2 class="h">Visitor messages (${T.length})</h2><p class="xs muted">Visitors write from “Chat with the Yalla team”. If configured, incoming messages can queue a phone notification without message text. Check the dashboard for the source of truth. The app tells visitors there is no 24-hour cover yet.</p>` +
       (T.length ? `${teamNames()}<table class="docs"><tr><th>Last message</th><th>Account</th><th>Topic</th><th>Text</th><th>Unread</th><th>Owner</th><th>First reply</th><th class="acts"></th></tr>${T.map(x => `<tr><td>${when(x.last_at)}</td><td data-l="Account">${esc(String(x.thread_ref))}${x.guest ? ' <span class="tag">guest</span>' : ''}</td><td data-l="Topic">${tag(TOPIC_NAME[x.last_topic] || x.last_topic)}</td><td data-l="Text"><div dir="auto" class="tlast">${esc(x.last_body)}</div></td><td data-l="Unread">${x.unread ? `<b>${x.unread}</b>` : '0'}</td><td data-l="Owner">${ownerCell('chat', x.thread_user)}</td><td data-l="First reply">${dueCell(x.last_at, 'chat', x.unread > 0)}</td><td class="acts"><button class="btn sm" data-msgopen="${esc(x.thread_user)}">Open</button></td></tr>`).join('')}</table>` : '<div class="empty">No visitor messages yet.</div>');
@@ -514,31 +534,33 @@ function wire() {
     const mo = e.target.closest('[data-msgopen]'); if (mo) { chat = newChat(mo.dataset.msgopen); putOpen(chat.open); paused = true; render(); await load(softRender); render(); const r = document.getElementById('msg-reply'); if (r) r.focus(); return; }
     if (e.target.id === 'msg-back') { chat = newChat(null); putOpen(null); paused = false; await load(); render(); return; }
     if (e.target.id === 'msg-retry') { e.target.disabled = true; chat.read = 'loading'; render(); await readThread(); render(); return; }
+    if (e.target.id === 'msg-mine' || e.target.id === 'msg-again') {   // the person decides (backend without references)
+      const c = chat, th = c.open, p = c.pend; if (!p || p.state !== 'manual' || c.busy) return;
+      if (e.target.id === 'msg-mine') { c.pend = null; putPend(th, null); c.draft = ''; putDraft(th, ''); c.msg = 'Marked as sent.'; render(); return; }
+      c.pend = null; putPend(th, null); await staffAttempt(c, th, p.body, newCid(), true); return;
+    }
     if (e.target.id === 'msg-send' || e.target.id === 'msg-check') {
       const c = chat, th = c.open, ta = document.getElementById('msg-reply');
       if (!th || c.busy) return;
-      if (e.target.id === 'msg-check') {   // an earlier reply was not confirmed: look before sending it again
-        const p = c.pend; if (!p) return;
-        e.target.disabled = true; c.busy = true; c.msg = 'Checking the conversation…'; render();
-        const ok = await readThread(); c.busy = false;
-        if (chat !== c) return;
-        if (!ok) { c.msg = 'Still could not check the conversation. Nothing was sent again. Try again.'; render(); return; }
-        if (arrived(c.rows, p)) { c.pend = null; putPend(th, null); c.draft = ''; putDraft(th, ''); c.msg = 'It had arrived. Sent; the visitor sees it in the app.'; render(); return; }
-        c.pend = null; putPend(th, null); if (ta) ta.value = p.body;   // confirmed missing: send it once, below
-      } else if (c.pend) return;   // never a direct send while an earlier reply is unconfirmed
+      if (e.target.id === 'msg-check') {   // an earlier reply was not confirmed: ask about that exact attempt before anything else
+        const p = c.pend; if (!p || p.state !== 'unconfirmed') return;
+        e.target.disabled = true; c.busy = true; c.msg = 'Checking…'; render();
+        if (!p.legacy && STAFF_IDS !== false) {
+          const code = await rpcCode('team_reply_status', { p_user: th, p_client_id: p.cid });
+          c.busy = false; if (chat !== c) return;
+          if (code.startsWith('ok:')) { c.pend = null; putPend(th, null); c.draft = ''; putDraft(th, ''); c.msg = 'It had arrived. Sent; the visitor sees it in the app.'; await readThread(); render(); return; }
+          if (code === 'missing') { await staffAttempt(c, th, p.body, p.cid, false); return; }   // that exact attempt is missing: retry with the SAME reference
+          if (!noFn(code)) { c.msg = 'Still could not check. Nothing was sent again. Try again.'; render(); return; }
+          STAFF_IDS = false; p.legacy = true;
+        }
+        c.busy = true; const ok = await readThread(); c.busy = false; if (chat !== c) return;
+        if (!ok) { c.msg = 'Could not load the conversation to check. Nothing was sent again. Try again.'; render(); return; }
+        p.state = 'manual'; putPend(th, p); c.msg = ''; render(); return;   // never resend automatically without a reference
+      }
+      if (c.pend) return;   // never a direct send while an earlier reply is unconfirmed
       const body = (ta ? ta.value : c.draft).trim(); if (!body || !c.readAt) return;
-      const p = { body, before: sameTeam(c.rows, body), lastId: maxId(c.rows), at: Date.now(), state: 'sending' };
-      c.draft = body; putDraft(th, body); c.busy = true; c.pend = p; putPend(th, p); c.msg = 'Sending…'; render();
-      const code = await rpcCode('team_reply', { p_user: th, p_body: body });
-      // The outcome is stored with its thread even if the screen moved on, so a later visit shows the truth.
-      const ok = code.startsWith('ok:'), unsure = !ok && uncertain(code);
-      if (ok || !unsure) { putPend(th, null); if (ok) putDraft(th, ''); }
-      if (chat !== c) return;
-      c.busy = false;
-      if (ok) { c.pend = null; c.draft = ''; c.msg = 'Sent. The visitor sees it in the app.'; await readThread(); }
-      else if (unsure) { p.state = 'unconfirmed'; c.msg = 'No answer from the server. Check before sending again, so the visitor does not get it twice.'; }
-      else { c.pend = null; c.msg = 'Not sent: ' + code + '. Your text is still in the box.'; }
-      if (chat === c) { render(); const r = document.getElementById('msg-reply'); if (r) r.focus(); } return; }
+      await staffAttempt(c, th, body, newCid(), STAFF_IDS === false); return;
+    }
     if (e.target.id === 'rf') { e.target.disabled = true; await refreshAll(); toast(Object.keys(LS.fail).length ? 'Some lists still did not load' : 'Updated'); return; }
     if (e.target.id === 'pn-no') { panel = null; render(); return; }
     if (e.target.id === 'rn-ok' || e.target.id === 'ap-ok') { await submitPanel(); return; }

@@ -397,7 +397,7 @@ document.addEventListener('click',async e=>{const el=e.target.closest('[data-act
   let keyGone=false;if(cl.ok){try{localStorage.removeItem(KEY);keyGone=localStorage.getItem(KEY)===null}catch(_){keyGone=false}}
   if(!cl.ok||!keyGone){toast(t('rs9Fail'));render();break}
   LIVE.undoDoc=null;LIVE.shared=null;S=Object.assign(JSON.parse(JSON.stringify({lang:S.lang,onboarded:false,profile:{name:'',nationality:'DE',purpose:'ancient',who:'solo',budget:'mid',access:false,arrive:'',days:3,interests:['history','food']},currency:'EUR',itin:defaultItin,bookings:[],reports:[],visa:{},depart:{},care:{step:0,hospital:null}})));save();stack=[];view={name:'welcome',p:{}};render();
-  toast((cl.signedIn?t('rs9DoneAcct',{e:cl.email}):cl.guest?t('rs9DoneGuest'):t('rs9DoneOff'))+(cl.sending?' '+t('rs9Sending',{n:cl.sending}):''));break}
+  toast((cl.signedIn?t('rs9DoneAcct',{e:cl.email}):cl.guest?t('rs9DoneGuest'):t('rs9DoneOff'))+(cl.sending?' '+t('rs9Sending',{n:cl.sending}):'')+' '+t('rs9Tabs'));break}
  }
 });
 document.addEventListener('change',e=>{const el=e.target;if(el.matches('[data-act=visaChk]')){S.visa[el.dataset.k]=el.checked;save()}if(el.matches('[data-act=dep]')){S.depart[el.dataset.k]=el.checked;save()}});
@@ -1239,8 +1239,11 @@ function swHas(urls){const sw=navigator.serviceWorker&&navigator.serviceWorker.c
  return new Promise(res=>{const ch=new MessageChannel(),to=setTimeout(()=>res(null),3000);ch.port1.onmessage=e=>{clearTimeout(to);res(e.data&&Array.isArray(e.data.held)?e.data.held:null)};
   try{sw.postMessage({type:'yalla-has',urls:urls.map(u=>new URL(u,location.href).href)},[ch.port2])}catch(_){clearTimeout(to);res(null)}})}
 function lazyErr(name){return topbar(t('lz9T'))+`<main class="stack"><div class="card stack" role="alert" style="gap:10px"><p>${t('lz9D')}</p><div class="row wrap" style="gap:8px"><button class="btn" data-act="xLazyRetry" data-v="${esc(name)}">${t('lz9Retry')}</button><button class="btn sec" data-act="xLazyReload">${t('lz9Reload')}</button></div></div></main>`}
-function clearChatLocal(){let ks;try{ks=Object.keys(sessionStorage)}catch(_){return true}   // no session storage: nothing could be stored there
- const mine=k=>k.startsWith('yalla-tc-');ks.filter(mine).forEach(k=>{try{sessionStorage.removeItem(k)}catch(_){}});
+// Retest 3: the local chat scope is this tab's visitor text (yalla-tc-*) AND the team dashboard's text in the same tab
+// (yalla-staff-* drafts, unconfirmed replies, open thread). __ycClear tells sends still in flight that a clear happened,
+// so their late answers write nothing back.
+function clearChatLocal(){window.__ycClear=(window.__ycClear||0)+1;let ks;try{ks=Object.keys(sessionStorage)}catch(_){return true}   // no session storage: nothing could be stored there
+ const mine=k=>k.startsWith('yalla-tc-')||k.startsWith('yalla-staff-');ks.filter(mine).forEach(k=>{try{sessionStorage.removeItem(k)}catch(_){}});
  try{return !Object.keys(sessionStorage).some(mine)}catch(_){return false}}
 function __lazyView(name,load){let p=null,err=null;
  // retest: a screen file that never answers counts as failed after LAZY_DEADLINE (Try again / Reload); if it arrives

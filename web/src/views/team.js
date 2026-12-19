@@ -17,11 +17,14 @@ const acct = () => (window.YC && window.YC.user && window.YC.user.id) || 'guest'
 const dKey = a => 'yalla-tc-draft:' + (a || acct()), pKey = a => 'yalla-tc-pend:' + (a || acct());
 const getDraft = () => { try { return sessionStorage.getItem(dKey()) || ''; } catch (_) { return ''; } };
 const putDraft = (v, a) => { try { if (v) sessionStorage.setItem(dKey(a), v); else sessionStorage.removeItem(dKey(a)); } catch (_) {} };
-const getPend = () => { try { const v = JSON.parse(sessionStorage.getItem(pKey()) || 'null'); return v && typeof v.body === 'string' ? { ...v, state: 'unconfirmed' } : null; } catch (_) { return null; } };
-const putPend = (v, a) => { try { if (v) sessionStorage.setItem(pKey(a), JSON.stringify({ body: v.body, before: v.before, lastId: v.lastId, at: v.at })); else sessionStorage.removeItem(pKey(a)); } catch (_) {} };
-const mine = (rows, body) => (rows || []).filter(m => m.sender === 'visitor' && String(m.body).trim() === body).length;
-const maxId = rows => (rows || []).reduce((m, r) => Math.max(m, Number(r.id) || 0), 0);
-const arrived = (rows, p) => (p.lastId ? (rows || []).some(m => m.sender === 'visitor' && (Number(m.id) || 0) > p.lastId && String(m.body).trim() === p.body) : mine(rows, p.body) > p.before);
+// Retest 3: the recovery note for a send (its text, its own reference cid, and whether the backend could take a
+// reference) is written and read back BEFORE anything is sent; if this tab cannot keep it, nothing is sent. Text is never
+// taken as proof that an attempt arrived: with references the server answers for that exact attempt; without them
+// (older backend, 'legacy') the person decides after looking at the conversation.
+const getPend = () => { try { const v = JSON.parse(sessionStorage.getItem(pKey()) || 'null'); return v && typeof v.body === 'string' ? { ...v, cid: v.cid || null, legacy: !!v.legacy || !v.cid, state: v.manual ? 'manual' : 'unconfirmed' } : null; } catch (_) { return null; } };   // a note from an older version has no reference: the person decides
+const pendJson = v => JSON.stringify({ body: v.body, cid: v.cid, legacy: !!v.legacy, manual: v.state === 'manual', at: v.at });
+const putPend = (v, a) => { try { if (v) { const j = pendJson(v); sessionStorage.setItem(pKey(a), j); return sessionStorage.getItem(pKey(a)) === j; } sessionStorage.removeItem(pKey(a)); return sessionStorage.getItem(pKey(a)) === null; } catch (_) { return false; } };
+const newCid = () => { try { if (crypto.randomUUID) return crypto.randomUUID(); } catch (_) {} const b = crypto.getRandomValues(new Uint8Array(16)); b[6] = (b[6] & 15) | 64; b[8] = (b[8] & 63) | 128; const h = [...b].map(x => x.toString(16).padStart(2, '0')).join(''); return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`; };
 
 async function load(quiet) {
   const a = acct(), seq = ++readSeq;
@@ -53,12 +56,13 @@ export function install_team_1() {
       : (state.st === 'fail' ? `<div class="small muted" role="alert">${t('tc9Stale', { t: esc(when(new Date(state.at).toISOString())) })} <button class="pill" data-act="tcReload">${t('ctRetry')}</button></div>` : '')
         + (!rows.length && !p.pend ? `<div class="ask8empty small muted">${t('tc8Empty')}</div>`
         : rows.map(m => `<div class="ask8m ${m.sender === 'visitor' ? 'me' : 'bot'}"><div dir="auto">${esc(m.body)}</div><div class="tc8w">${m.sender === 'team' ? t('tc8Team') + ' · ' : ''}${esc(when(m.created_at))}</div></div>`).join(''))
-        + (p.pend ? `<div class="ask8m me"><div dir="auto">${esc(p.pend.body)}</div><div class="tc8w">${p.pend.state === 'sending' ? t('tc8Sending') : `<b>${t('tc9Unconf')}</b>`}</div></div>` : '');
+        + (p.pend ? `<div class="ask8m me"><div dir="auto">${esc(p.pend.body)}</div><div class="tc8w">${p.pend.state === 'sending' ? t('tc8Sending') : `<b>${t('tc9Unconf')}</b>`}</div></div>` : '')
+        + (p.pend && p.pend.state === 'manual' ? `<div class="small" role="alert">${t('tc9Manual')}</div><div class="ask8a"><button type="button" class="pill" data-act="tcMine">${t('tc9Mine')}</button><button type="button" class="pill" data-act="tcAgain">${t('tc9Again')}</button></div>` : '');
     return topbar(t('tc8T')) + `<main class="stack ask8">${head}
      <div class="ask8log" role="log" aria-live="polite" aria-label="${t('tc8T')}">${log}</div>
      <form class="tc8f" id="tc8-form"><fieldset class="tc8topics"><legend class="small b">${t('tc8About')}</legend>${TOPICS.map(k => `<label class="pill${p.topic === k ? ' on' : ''}"><input type="radio" name="tc8t" value="${k}"${p.topic === k ? ' checked' : ''}> ${t('tc8_' + k)}</label>`).join('')}</fieldset>
       <label class="sr8" for="tc8-q">${t('tc8Ph')}</label>
-      <div class="ask8f8"><textarea id="tc8-q" rows="2" maxlength="${MAX}" dir="auto" placeholder="${t('tc8Ph')}">${esc(p.draft || '')}</textarea><button type="submit" class="btn" aria-label="${t(p.pend && p.pend.state === 'unconfirmed' ? 'tc9Check' : 'ask8Send')}"${p.busy ? ' disabled' : ''}>${ic('up', 'currentColor', 20)}</button></div>
+      <div class="ask8f8"><textarea id="tc8-q" rows="2" maxlength="${MAX}" dir="auto" placeholder="${t('tc8Ph')}">${esc(p.draft || '')}</textarea><button type="submit" class="btn" aria-label="${t(p.pend && p.pend.state === 'unconfirmed' ? 'tc9Check' : 'ask8Send')}"${p.busy || (p.pend && p.pend.state === 'manual') ? ' disabled' : ''}>${ic('up', 'currentColor', 20)}</button></div>
       ${p.pend && p.pend.state === 'unconfirmed' ? `<button type="button" class="btn sec" data-act="tcCheck">${t('tc9Check')}</button>` : ''}
       <div class="small" role="status" aria-live="polite">${esc(p.msg || '')}</div></form></main>`;
   };
@@ -66,33 +70,57 @@ export function install_team_1() {
     if (!e.target || e.target.id !== 'tc8-form') return; e.preventDefault();
     send(!!(view.p.pend && view.p.pend.state === 'unconfirmed'));   // while unconfirmed, the button checks first
   });
-  async function send(check) {
-    const p = view.p, a = acct(), ta = document.getElementById('tc8-q');
-    if (p.busy) return;
-    if (p.pend && p.pend.state === 'unconfirmed') {
-      if (!check) return;   // never a direct second send while the first is unconfirmed: Check reads the thread first
-      const pend = p.pend; p.busy = true; p.msg = t('tc9Checking'); render();
-      const ok = await load(true); p.busy = false;
-      if (acct() !== a || view.p !== p) return;
-      if (!ok) { p.msg = t('tc9CheckFail'); render(); return; }
-      if (arrived(state.rows, pend)) { p.pend = null; putPend(null, a); p.draft = ''; putDraft('', a); p.msg = t('tc8Sent'); render(); return; }
-      p.pend = null; putPend(null, a); if (ta) ta.value = pend.body;   // confirmed missing: send it once, below
-    }
-    const body = (ta ? ta.value : p.draft || '').trim();
-    if (!body) return;
-    const pend = { body, before: mine(state.rows, body), lastId: maxId(state.rows), at: Date.now(), state: 'sending' };
-    p.draft = body; putDraft(body, a); p.busy = true; p.pend = pend; putPend(pend, a); p.msg = t('tc8Sending'); render();
-    let r; try { r = await window.YC.chatSend(body, p.topic); } catch (_) { r = { ok: false, code: 'uncertain' }; }
+  // one attempt: the note first (verified), then the send; the outcome is kept with the account it was sent for
+  async function attempt(p, a, body, cid, legacy) {
+    const pend = { body, cid, legacy: !!legacy, at: Date.now(), state: 'sending' };
+    if (!putPend(pend, a)) { p.msg = t('tc9NoNote'); render(); return; }   // nothing sent: the draft stays in the box
+    const g = window.__ycClear || 0;
+    p.draft = body; putDraft(body, a); p.busy = true; p.pend = pend; p.msg = t('tc8Sending'); render();
+    let r; try { r = await window.YC.chatSend(body, p.topic, legacy ? null : cid); } catch (_) { r = { ok: false, code: 'uncertain' }; }
+    if ((window.__ycClear || 0) !== g) { putPend(null, a); putDraft('', a); return; }   // this phone was cleared meanwhile: write nothing back
+    if (r && r.legacy) pend.legacy = true;
     const unsure = !r || r.code === 'uncertain';
-    if (r && r.ok) { putPend(null, a); putDraft('', a); } else if (!unsure) putPend(null, a);   // stored with the account it was sent for
+    if (r && r.ok) { putPend(null, a); putDraft('', a); } else if (!unsure) putPend(null, a); else { pend.state = 'unconfirmed'; putPend(pend, a); }
     if (acct() !== a || view.p !== p) return;   // the screen moved on: the next visit reads the stored outcome
     p.busy = false;
     if (r && r.ok) { p.pend = null; p.draft = ''; p.msg = t('tc8Sent'); await load(true); }
-    else if (unsure) { pend.state = 'unconfirmed'; p.msg = t('tc9UnconfD'); render(); }
+    else if (unsure) { p.msg = t('tc9UnconfD'); render(); }
     else { p.pend = null; p.msg = t(!navigator.onLine ? 'tc8Offline' : r.code === 'rate_limited' ? 'tc8Rate' : r.code === 'no_links' ? 'tc8Links' : 'tc8NotSent'); render(); }
     const i = document.getElementById('tc8-q'); if (i) i.focus();
   }
+  async function send(check) {
+    const p = view.p, a = acct(), ta = document.getElementById('tc8-q');
+    if (p.busy) return;
+    if (p.pend && p.pend.state === 'manual') return;   // waiting for the person's decision
+    if (p.pend && p.pend.state === 'unconfirmed') {
+      if (!check) return;   // never a direct second send while the first is unconfirmed
+      const pend = p.pend;
+      if (!pend.legacy && window.YC.chatStatus) {
+        p.busy = true; p.msg = t('tc9Checking'); render();
+        let st; try { st = await window.YC.chatStatus(pend.cid); } catch (_) { st = { ok: false }; }
+        p.busy = false;
+        if (acct() !== a || view.p !== p) return;
+        if (st && st.ok && st.stored) { p.pend = null; putPend(null, a); p.draft = ''; putDraft('', a); p.msg = t('tc8Sent'); await load(true); return; }
+        if (st && st.ok && !st.stored) return attempt(p, a, pend.body, pend.cid, false);   // that exact attempt is missing: retry with the SAME reference (the server stores it at most once)
+        if (!(st && st.legacy)) { p.msg = t('tc9CheckFail'); render(); return; }
+        pend.legacy = true;
+      }
+      // no reference on this backend: show the conversation and let the person decide; never resend automatically
+      await load(true);
+      if (acct() !== a || view.p !== p) return;
+      pend.state = 'manual'; putPend(pend, a); p.msg = ''; render(); return;
+    }
+    const body = (ta ? ta.value : p.draft || '').trim();
+    if (!body) return;
+    return attempt(p, a, body, newCid(), window.YC.chatIds === false);
+  }
+  async function decide(again) {
+    const p = view.p, a = acct(), pend = p.pend; if (!pend || pend.state !== 'manual' || p.busy) return;
+    if (!again) { p.pend = null; putPend(null, a); p.draft = ''; putDraft('', a); p.msg = t('tc9Marked'); render(); return; }
+    p.pend = null; return attempt(p, a, pend.body, newCid(), true);   // the person saw it is not there: send it once more
+  }
   document.addEventListener('change', e => { if (e.target && e.target.name === 'tc8t' && view.name === 'team') { view.p.topic = e.target.value; const ta = document.getElementById('tc8-q'); view.p.draft = ta ? ta.value : view.p.draft; render(); } });
   document.addEventListener('input', e => { if (e.target && e.target.id === 'tc8-q' && view.name === 'team') { view.p.draft = e.target.value.slice(0, MAX); putDraft(view.p.draft); } });
-  document.addEventListener('click', e => { const el = e.target.closest && e.target.closest('[data-act="tcReload"],[data-act="tcCheck"]'); if (!el) return; if (el.dataset.act === 'tcCheck') send(true); else load(); });
+  document.addEventListener('click', e => { const el = e.target.closest && e.target.closest('[data-act="tcReload"],[data-act="tcCheck"],[data-act="tcMine"],[data-act="tcAgain"]'); if (!el) return;
+    const k = el.dataset.act; if (k === 'tcCheck') send(true); else if (k === 'tcMine') decide(false); else if (k === 'tcAgain') decide(true); else load(); });
 }

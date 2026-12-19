@@ -84,10 +84,22 @@ function rpc(name, a) {
     if (o) db.case_owners.push({ kind: a.p_kind, ref: a.p_ref, owner: o, set_at: new Date().toISOString() });
     return ok('ok');
   }
+  // retest 3: message references (migration 20261221_01). db.clientIds === false = backend without it (function not found)
+  const noFn = () => Promise.resolve({ data: null, error: { code: 'PGRST202', message: 'Could not find the function public.' + name + ' with the given arguments' } });
+  if (name === 'team_reply_status') {
+    if (db.clientIds === false) return noFn();
+    const m = db.chat.find(x => x.thread_user === a.p_user && x.client_id === a.p_client_id && x.sender === 'team');
+    return ok(m ? 'ok:' + m.id : 'missing');
+  }
   if (name === 'team_reply') {
+    if ('p_client_id' in a) {
+      if (db.clientIds === false) return noFn();
+      const had = db.chat.find(x => x.thread_user === a.p_user && x.client_id === a.p_client_id && x.sender === 'team');
+      if (had) return ok('ok:' + had.id);   // the same attempt again: nothing new stored
+    }
     const b = String(a.p_body || '').trim(); if (!b) return ok('empty'); if (b.length > 1000) return ok('too_long');
     const last = db.chat.filter(m => m.thread_user === a.p_user).pop(); if (!last) return ok('no_thread');
-    const m = { id: db.chat.length + 1, thread_user: a.p_user, sender: 'team', topic: last.topic, body: b, team_member: 'team', created_at: new Date().toISOString(), read: false };
+    const m = { id: db.chat.length + 1, thread_user: a.p_user, sender: 'team', topic: last.topic, body: b, team_member: 'team', created_at: new Date().toISOString(), read: false, client_id: a.p_client_id || null };
     db.chat.push(m); return ok('ok:' + m.id);
   }
   if (name === 'review_provider_document') {
@@ -180,7 +192,7 @@ export function createClient() {
     // retest H8B: rpcDelay[name] ms before the answer; lostRpc[name]: the call is carried out, then the answer is lost
     rpc: (name, a) => {
       const dl = (db.rpcDelay || {})[name], lost = (db.lostRpc || {})[name];
-      const run = () => { const r = rpc(name, a); return lost ? Promise.resolve(r).then(() => ({ data: null, error: { message: 'Failed to fetch' } })) : r; };
+      const run = () => { const r = rpc(name, a); return lost ? Promise.resolve(r).then(x => (x && x.error ? x : { data: null, error: { message: 'Failed to fetch' } })) : r; };   // only an answer that was carried out is 'lost'
       return dl ? new Promise(res => setTimeout(res, dl)).then(run) : run();
     },
     channel() { const c = { on: () => c, subscribe: () => c }; return c; },

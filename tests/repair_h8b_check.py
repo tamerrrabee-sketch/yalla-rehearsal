@@ -28,13 +28,24 @@ VFAKE = r"""
 window.__chat = window.__chat || { rows: JSON.parse(sessionStorage.getItem('test-chat-rows') || '[]'), calls: [], next: 'ok', listFail: false };
 window.YC = { enabled: true, user: %s,
   chatList: async () => (__chat.listFail ? { ok: false } : { ok: true, rows: JSON.parse(JSON.stringify(__chat.rows)) }),
-  chatSend: async (b, t) => { __chat.calls.push([b, t]); const c = __chat.next;
-    const store = () => __chat.rows.push({ id: __chat.rows.length + 1, sender: 'visitor', topic: t, body: b, created_at: new Date().toISOString() });
+  // retest 3: per-attempt references like migration 20261221_01; __chat.noIds = backend without it; __chat.statusFail = lookup fails
+  chatSend: async (b, t, cid) => { __chat.calls.push([b, t, cid || null]); const c = __chat.next;
+    const legacy = !cid || !!__chat.noIds;
+    if (!legacy) { const had = __chat.rows.find(m => m.client_id === cid); if (had) return { ok: true, id: had.id }; }
+    const store = () => __chat.rows.push({ id: __chat.rows.length + 1, sender: 'visitor', topic: t, body: b, created_at: new Date().toISOString(), client_id: legacy ? null : cid });
+    if (legacy) { const r0 = await (async () => {
+      if (c === 'slow') { await new Promise(r => setTimeout(r, 1500)); store(); return { ok: true }; }
+      if (c === 'lost') { store(); return { ok: false, code: 'uncertain' }; }
+      if (c === 'net') return { ok: false, code: 'uncertain' };
+      if (c !== 'ok') return { ok: false, code: c };
+      store(); return { ok: true }; })(); return { ...r0, legacy: true }; }
     if (c === 'slow') { await new Promise(r => setTimeout(r, 1500)); store(); return { ok: true }; }
     if (c === 'lost') { store(); throw new TypeError('Failed to fetch'); }
     if (c === 'net') return { ok: false, code: 'uncertain' };
     if (c !== 'ok') return { ok: false, code: c };
     store(); return { ok: true }; },
+  chatStatus: async cid => { __chat.statusCalls = (__chat.statusCalls || 0) + 1; if (__chat.noIds) return { ok: false, legacy: true }; if (__chat.statusFail) return { ok: false };
+    const m = __chat.rows.find(x => x.client_id === cid && x.sender === 'visitor'); return m ? { ok: true, stored: true, id: m.id } : { ok: true, stored: false }; },
   tipsFor: async () => ({ ok: true, rows: [] }), tipSubmit: async () => ({ ok: false }) };
 window.dispatchEvent(new Event('yalla-cloud'));
 """
@@ -51,10 +62,49 @@ async def vsend(pg, text):
     await pg.fill('#tc8-q', text); await pg.click('#tc8-form [type=submit]'); await pg.wait_for_timeout(300)
 async def vlog(pg): return await pg.inner_text('.ask8log')
 
+async def h1_same_tab(b, S):
+    # H1 (retest 3) Clear data covers the team dashboard's text in the same tab too
+    ctx, pg = await A['open_page'](b, seed={**S, 'lostRpc': {'team_reply': True}})
+    await open_thread(pg); await pg.fill('#msg-reply', 'Staff unconfirmed'); await pg.click('#msg-send'); await pg.wait_for_timeout(400)
+    await pg.click('#msg-back'); await pg.wait_for_timeout(200); await open_thread(pg, 'u-visitor-chat-1'); await pg.fill('#msg-reply', 'Staff draft text'); await pg.wait_for_timeout(100)
+    staff = await pg.evaluate("Object.keys(sessionStorage).filter(k=>k.startsWith('yalla-staff-')).sort()")
+    check(len(staff) >= 3, f'H1 setup: staff draft, unconfirmed reply and open thread stored ({staff})')
+    async def blank(r): await r.fulfill(body='window.YALLA_CONFIG={};', content_type='application/javascript')
+    await ctx.route('**/config.js', blank)
+    await pg.goto(A['BASE']); await pg.wait_for_timeout(500)
+    await pg.evaluate("localStorage.setItem('yalla-demo-v1', JSON.stringify({lang:'en',langChosen:true,onboarded:true,currency:'EGP',itin:[[]],bookings:[],reports:[],profile:{name:'T',days:3,purpose:'ancient',who:'solo',budget:'mid',interests:['history']}})); sessionStorage.setItem('yalla-splash','1'); sessionStorage.setItem('yalla-tc-draft:guest','Visitor text'); 0")
+    await pg.reload(); await pg.wait_for_timeout(900)
+    async def vclear(pg):
+        await pg.evaluate("window.__toasts=[];new MutationObserver(m=>m.forEach(x=>x.addedNodes.forEach(n=>{if(n.nodeType===1&&/toast/.test(n.className))__toasts.push(n.textContent)}))).observe(document.body,{childList:true,subtree:true}); YallaApp.go('settings'); 0")
+        await pg.wait_for_timeout(400); await pg.click('[data-act=resetAll]'); await pg.wait_for_timeout(200); await pg.click('[data-act=resetAll]'); await pg.wait_for_timeout(500)
+        return ' '.join(await pg.evaluate("__toasts"))
+    await pg.evaluate("(()=>{const r=Storage.prototype.removeItem;Storage.prototype.removeItem=function(k){if(this===sessionStorage&&String(k).startsWith('yalla-staff-pend:'))throw new DOMException('denied','SecurityError');return r.call(this,k)}})(); 0")
+    msg = await vclear(pg)
+    left = await pg.evaluate("Object.keys(sessionStorage).filter(k=>k.startsWith('yalla-staff-pend:')).length")
+    check('could not be fully cleared' in msg and 'Cleared from this phone' not in msg and left == 1, f'H1 refused staff-key removal: partial, not "cleared" ({msg[:90]!r}, pending left={left})')
+    await pg.reload(); await pg.wait_for_timeout(900)
+    msg = await vclear(pg)
+    left = await pg.evaluate("Object.keys(sessionStorage).filter(k=>k.startsWith('yalla-staff-')||k.startsWith('yalla-tc-'))")
+    check('Cleared from this phone' in msg and 'Other open Yalla tabs' in msg and not left, f'H1 retry: visitor and staff text gone, then "cleared" with the other-tabs limit ({msg[-120:]!r}, left={left})')
+    await ctx.unroute('**/config.js', blank)
+    await pg.goto(A['BASE'] + 'admin.html'); await pg.wait_for_timeout(900)
+    reopened = await pg.locator('#msg-reply').count()
+    await open_thread(pg)
+    t = await tv(pg)
+    check(reopened == 0 and await pg.input_value('#msg-reply') == '' and 'Not confirmed' not in t and await pg.locator('#msg-check').count() == 0, 'H1 admin reopened after clear: no open thread, draft or pending reply')
+    await open_thread(pg, 'u-visitor-chat-1') if await pg.locator('#msg-back').count() == 0 else None
+    if await pg.locator('#msg-back').count(): await pg.click('#msg-back'); await pg.wait_for_timeout(200); await open_thread(pg, 'u-visitor-chat-1')
+    check(await pg.input_value('#msg-reply') == '', 'H1 the other thread\'s staff draft is gone too')
+    await ctx.close()
+
 async def main():
     async with async_playwright() as p:
         b = await p.chromium.launch()
         S = A['SEED']
+        if os.environ.get('ONLY_H1') == '1':
+            await h1_same_tab(b, S); await b.close()
+            if FAILS: print('H8B CHECK FAILED:'); [print(' -', f) for f in FAILS]; sys.exit(1)
+            print('H1 same-tab staff+visitor clear OK'); return
         for width in (() if ONLY_VISITOR else (390, 1280)):
             W = f'[staff {width}]'
             # S1 Refresh and re-render keep an unsent reply; a page reload brings back the same thread and draft
@@ -132,8 +182,8 @@ async def main():
             ctx, pg = await A['open_page'](b, width=width, seed={**S, 'failRpc': {'team_reply': 'net'}})
             await open_thread(pg); await pg.fill('#msg-reply', 'Never arrived'); await pg.click('#msg-send'); await pg.wait_for_timeout(400)
             check(await pg.locator('#msg-check').count() == 1, f'{W} unanswered send: check offered')
-            await pg.evaluate("__fakeDb.failRpc={team_thread:'net', team_reply:'net'}"); await pg.click('#msg-check'); await pg.wait_for_timeout(400)
-            check('Nothing was sent again' in await tv(pg) and await count_body(pg, 'Never arrived') == 0, f'{W} check that cannot read the thread sends nothing')
+            await pg.evaluate("__fakeDb.failRpc={team_reply_status:'net', team_reply:'net'}"); await pg.click('#msg-check'); await pg.wait_for_timeout(400)
+            check('Nothing was sent again' in await tv(pg) and await count_body(pg, 'Never arrived') == 0, f'{W} a check that cannot ask about the attempt sends nothing')
             await pg.evaluate("__fakeDb.failRpc={}"); await pg.click('#msg-check'); await pg.wait_for_timeout(500)
             check(await count_body(pg, 'Never arrived') == 1 and 'Sent.' in await tv(pg), f'{W} check that finds nothing sends exactly once')
             await ctx.close()
@@ -168,6 +218,55 @@ async def main():
             await pg.click('#msg-back'); await pg.wait_for_timeout(1300); await open_thread(pg)
             check(await pg.locator('#msg-check').count() == 1 and 'Not confirmed' in await tv(pg), f'{W} returning after a send that lost its answer while away: Not confirmed, Check only')
             await ctx.close()
+            # S10 (retest 3) the recovery note is written before sending; text is never proof of delivery
+            async def rpc_n(pg, name): return len(await A['rpcs'](pg, name))
+            REFUSE = "(()=>{const s=Storage.prototype.setItem;Storage.prototype.setItem=function(k,v){if(this===sessionStorage&&String(k).startsWith('yalla-staff-pend:'))throw new DOMException('quota','QuotaExceededError');return s.call(this,k,v)}})(); 0"
+            ctx, pg = await A['open_page'](b, width=width, seed={**S})
+            await open_thread(pg); await pg.evaluate(REFUSE); n0 = await rpc_n(pg, 'team_reply')
+            await pg.fill('#msg-reply', 'Note refused'); await pg.click('#msg-send'); await pg.wait_for_timeout(400)
+            check('could not keep a recovery note' in await tv(pg) and await rpc_n(pg, 'team_reply') == n0 and await count_body(pg, 'Note refused') == 0 and await pg.input_value('#msg-reply') == 'Note refused',
+                  f'{W} note refused: not sent, no write request, text kept')
+            await pg.reload(); await pg.wait_for_timeout(900)
+            check(await pg.locator('#msg-check').count() == 0 and 'Not confirmed' not in await tv(pg) and await count_body(pg, 'Note refused') == 0, f'{W} note refused: after reload nothing pending and nothing stored')
+            await ctx.close()
+            # failed status lookup: still Not confirmed, no write
+            ctx, pg = await A['open_page'](b, width=width, seed={**S, 'lostRpc': {'team_reply': True}})
+            await open_thread(pg); await pg.fill('#msg-reply', 'Lookup fails'); await pg.click('#msg-send'); await pg.wait_for_timeout(400)
+            await pg.evaluate("__fakeDb.lostRpc={}; __fakeDb.failRpc={team_reply_status:'net'}"); n0 = await rpc_n(pg, 'team_reply')
+            await pg.click('#msg-check'); await pg.wait_for_timeout(400)
+            check(await rpc_n(pg, 'team_reply') == n0 and await pg.locator('#msg-check').count() == 1 and await count_body(pg, 'Lookup fails') == 1, f'{W} failed lookup: still unconfirmed, no write request')
+            await ctx.close()
+            # same text from another writer while this attempt is missing: the attempt is still treated as missing (sent once)
+            ctx, pg = await A['open_page'](b, width=width, seed={**S, 'failRpc': {'team_reply': 'net'}})
+            await open_thread(pg); await pg.fill('#msg-reply', 'Same words'); await pg.click('#msg-send'); await pg.wait_for_timeout(400)
+            await pg.evaluate(f"__fakeDb.failRpc={{}}; __fakeDb.chat.push({{id:900,thread_user:{json.dumps(TH)},sender:'team',topic:'booking',body:'Same words',team_member:'other',created_at:new Date().toISOString(),read:false,client_id:null}}); 0")
+            await pg.click('#msg-check'); await pg.wait_for_timeout(500)
+            check(await count_body(pg, 'Same words') == 2 and 'Sent.' in await tv(pg), f'{W} same text by another writer is not taken as this attempt ({await count_body(pg, "Same words")} rows)')
+            await ctx.close()
+            # long history: the stored attempt is found by its reference, not by scanning the thread
+            ctx, pg = await A['open_page'](b, width=width, seed={**S, 'lostRpc': {'team_reply': True}})
+            await open_thread(pg)
+            await pg.evaluate(f"for(let i=0;i<700;i++)__fakeDb.chat.unshift({{id:-1-i,thread_user:{json.dumps(TH)},sender:'visitor',topic:'trip',body:'old '+i,created_at:'2026-01-01T00:00:00Z',read:true}}); 0")
+            await pg.fill('#msg-reply', 'Deep in history'); await pg.click('#msg-send'); await pg.wait_for_timeout(400)
+            await pg.evaluate("__fakeDb.lostRpc={}; 0"); await pg.click('#msg-check'); await pg.wait_for_timeout(500)
+            check(await count_body(pg, 'Deep in history') == 1 and 'It had arrived' in await tv(pg), f'{W} long history (700+ rows): found by reference, no resend')
+            await ctx.close()
+            # backend without references: never resolved automatically; the person decides
+            for stored in (True, False):
+                ctx, pg = await A['open_page'](b, width=width, seed={**S, 'clientIds': False, ('lostRpc' if stored else 'failRpc'): {'team_reply': True if stored else 'net'}})
+                await pg.add_init_script("if(sessionStorage.getItem('test-chat'))window.__fakeDb.chat=JSON.parse(sessionStorage.getItem('test-chat'))")
+                await open_thread(pg); body = f'Legacy {stored}'
+                await pg.fill('#msg-reply', body); await pg.click('#msg-send'); await pg.wait_for_timeout(400)
+                await pg.evaluate("sessionStorage.setItem('test-chat', JSON.stringify(__fakeDb.chat)); 0")
+                await pg.reload(); await pg.wait_for_timeout(900)
+                await pg.evaluate("__fakeDb.failRpc={}; __fakeDb.lostRpc={}; 0"); n0 = await rpc_n(pg, 'team_reply'); c0 = await count_body(pg, body)
+                await pg.click('#msg-check'); await pg.wait_for_timeout(500)
+                check(await pg.locator('#msg-mine').count() == 1 and await pg.locator('#msg-again').count() == 1 and await rpc_n(pg, 'team_reply') == n0 and await count_body(pg, body) == c0,
+                      f'{W} [legacy {"stored" if stored else "missing"}] Check asks the person; no automatic resend')
+                await pg.click('#msg-mine' if stored else '#msg-again'); await pg.wait_for_timeout(500)
+                check(await count_body(pg, body) == 1 and await pg.locator('#msg-check, #msg-mine').count() == 0, f'{W} [legacy {"stored" if stored else "missing"}] the person\'s choice leaves exactly one reply')
+                await pg.evaluate("sessionStorage.removeItem('test-chat'); 0")
+                await ctx.close()
             # S8 refusal: Not sent, text kept
             ctx, pg = await A['open_page'](b, width=width, seed={**S})
             await open_thread(pg); await pg.fill('#msg-reply', 'x' * 5); await pg.evaluate("__fakeDb.failRpc={team_reply:'denied'}"); await pg.click('#msg-send'); await pg.wait_for_timeout(300)
@@ -225,6 +324,46 @@ async def main():
             check(await pg.locator('.note8').count() == 1, f'{W} hours / not-staff note kept')
             check(await pg.locator('a[href="tel:122"]').count() == 1, f'{W} emergency numbers kept')
             await ctx.close()
+        # (retest 3) visitor: note written before sending; references, failed lookup, same text, backend without references
+        sends = lambda body: "__chat.calls.filter(c=>c[0]===%s).length" % json.dumps(body)
+        rowsn = lambda body: "__chat.rows.filter(m=>m.body===%s).length" % json.dumps(body)
+        ctx, pg = await vpage(b, V['GUEST']); await vteam(pg)
+        await pg.evaluate("(()=>{const s=Storage.prototype.setItem;Storage.prototype.setItem=function(k,v){if(this===sessionStorage&&String(k).startsWith('yalla-tc-pend:'))throw new DOMException('quota','QuotaExceededError');return s.call(this,k,v)}})(); 0")
+        await vsend(pg, 'Visitor note refused')
+        check(await pg.evaluate(sends('Visitor note refused')) == 0 and await pg.input_value('#tc8-q') == 'Visitor note refused' and 'safety note' in await pg.inner_text('#tc8-form'), '[visitor] note refused: not sent, no write request, text kept')
+        await ctx.close()
+        ctx, pg = await vpage(b, V['GUEST']); await vteam(pg)
+        await pg.evaluate("__chat.next='lost'"); await vsend(pg, 'Visitor lookup fails')
+        await pg.evaluate("__chat.next='ok'; __chat.statusFail=true; 0"); await pg.click('[data-act=tcCheck]'); await pg.wait_for_timeout(400)
+        check(await pg.evaluate(sends('Visitor lookup fails')) == 1 and await pg.locator('[data-act=tcCheck]').count() == 1 and await pg.evaluate(rowsn('Visitor lookup fails')) == 1, '[visitor] failed lookup: still unconfirmed, no second write request')
+        await ctx.close()
+        # the observed case: a different-topic row with the same text must not count as this attempt
+        ctx, pg = await vpage(b, V['GUEST']); await vteam(pg)
+        await pg.evaluate("__chat.next='net'"); await vsend(pg, 'Same visitor words')
+        await pg.evaluate("__chat.next='ok'; __chat.rows.push({id:500,sender:'visitor',topic:'booking',body:'Same visitor words',created_at:new Date().toISOString(),client_id:null}); 0")
+        await pg.click('[data-act=tcCheck]'); await pg.wait_for_timeout(400)
+        check(await pg.evaluate(rowsn('Same visitor words')) == 2 and await pg.evaluate(sends('Same visitor words')) == 2, f'[visitor] same text in another row is not proof: the missing attempt is sent once (rows={await pg.evaluate(rowsn("Same visitor words"))})')
+        await ctx.close()
+        # backend without references: Check asks the person, never resends on its own
+        for stored in (True, False):
+            ctx, pg = await vpage(b, V['GUEST']); await vteam(pg)
+            await pg.evaluate("__chat.noIds=true; __chat.next=%s; 0" % json.dumps('lost' if stored else 'net'))
+            body = f'Visitor legacy {stored}'; await vsend(pg, body)
+            await pg.evaluate("__chat.next='ok'; 0"); n0 = await pg.evaluate(sends(body))
+            await pg.click('[data-act=tcCheck]'); await pg.wait_for_timeout(400)
+            check(await pg.locator('[data-act=tcMine]').count() == 1 and await pg.evaluate(sends(body)) == n0, f'[visitor legacy {"stored" if stored else "missing"}] Check asks the person; no automatic resend')
+            await pg.click('[data-act=tcMine]' if stored else '[data-act=tcAgain]'); await pg.wait_for_timeout(400)
+            check(await pg.evaluate(rowsn(body)) == 1 and await pg.locator('[data-act=tcCheck],[data-act=tcMine]').count() == 0, f'[visitor legacy {"stored" if stored else "missing"}] one message after the person\'s choice')
+            await ctx.close()
+        # a send still in flight when this phone is cleared writes nothing back
+        ctx, pg = await vpage(b, V['GUEST']); await vteam(pg)
+        await pg.evaluate("localStorage.setItem('yalla-demo-v1', localStorage.getItem('yalla-demo-v1')||JSON.stringify({lang:'en',onboarded:true})); __chat.next='slow'; 0")
+        await pg.fill('#tc8-q', 'In flight at clear'); await pg.click('#tc8-form [type=submit]'); await pg.wait_for_timeout(150)
+        await pg.evaluate("YallaApp.go('settings')"); await pg.wait_for_timeout(300)
+        await pg.click('[data-act=resetAll]'); await pg.wait_for_timeout(150); await pg.click('[data-act=resetAll]'); await pg.wait_for_timeout(1800)
+        left = await pg.evaluate("Object.keys(sessionStorage).filter(k=>k.startsWith('yalla-tc-'))")
+        check(not left, f'[visitor] a late answer after Clear data recreates no chat text ({left})')
+        await ctx.close()
         # (retest 2) visitor: unconfirmed message across reload, and a live account change
         for stored in (True, False):
             ctx, pg = await vpage(b, V['GUEST']); await vteam(pg)
@@ -257,6 +396,7 @@ async def main():
         left = await pg.evaluate("Object.keys(sessionStorage).filter(k=>k.startsWith('yalla-tc-draft:')).length")
         check(left >= 1, 'draft stored for the account')
         await ctx.close()
+        await h1_same_tab(b, S)
         # visitor -> staff -> visitor with independent sessions (shared synthetic thread store)
         ctx, pg = await vpage(b, V['GUEST']); await vteam(pg)
         await vsend(pg, 'Is Karnak open tonight?')
@@ -276,7 +416,7 @@ async def main():
         await actx.close(); await ctx.close(); await b.close()
     if FAILS:
         print('H8B CHECK FAILED:'); [print(' -', f) for f in FAILS]; sys.exit(1)
-    print('H8B checks OK (team chat: drafts per account and thread survive Refresh, redraw, reload and switches; loading / failed / refused / stale states with Retry and no Send on an unloaded thread; sending / sent / not confirmed; an unconfirmed reply survives reload and is reconciled before any resend (single-writer fixtures); visitor guest and signed-in; visitor -> staff -> visitor)')
+    print('H8B checks OK (team chat: drafts per account and thread survive Refresh, redraw, reload and switches; loading / failed / refused / stale states with Retry and no Send on an unloaded thread; sending / sent / not confirmed; recovery note written and verified before any send; unconfirmed attempts survive reload and are resolved by their own reference (never by text), or by the person on a backend without references; failed lookups send nothing; Clear data covers staff and visitor text in the same tab; visitor guest and signed-in; visitor -> staff -> visitor)')
 
 async def run():
     try: await main()

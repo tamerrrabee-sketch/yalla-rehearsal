@@ -385,14 +385,30 @@ else {
     return { ok: true, row: r ? { visited: r.visited || [], favs: r.favs || [], at: r.updated_at } : null };
   };
   YC.canBackup = () => !!jbUser();
-  YC.chatSend = async (body, topic) => {
+  // Retest 2 (H8B): each send attempt carries its own reference (cid). With migration 20261221_01 the server stores at
+  // most one message per reference and can say exactly whether that attempt was stored. Without it (function not
+  // found, nothing executed) the attempt is sent the older way and marked 'legacy': it can then never be confirmed
+  // automatically. YC.chatIds remembers which kind of backend answered (null until known).
+  const noFn = e => e && (e.code === 'PGRST202' || /could not find the function/i.test(String(e.message || '')));
+  const sendRpc = async (args) => { try { return await sb.rpc('send_team_message', args); } catch (e) { return { thrown: true }; } };
+  YC.chatIds = null;
+  YC.chatSend = async (body, topic, cid) => {
     const u = await ensureUser(); if (!u) return { ok: false, code: 'sign_in_required' };
-    let data, error;
-    try { ({ data, error } = await sb.rpc('send_team_message', { p_body: body, p_topic: topic || 'general' })); }
-    catch (e) { return { ok: false, code: 'uncertain' }; }   // no answer: the message may have been stored (retest H8B)
-    if (error) return { ok: false, code: /fetch|network|timeout|abort|load failed/i.test(String(error.message || '')) ? 'uncertain' : 'error' };
-    const s = String(data || '');
-    return s.startsWith('ok:') ? { ok: true, id: Number(s.slice(3)) } : { ok: false, code: s };
+    let legacy = !cid || YC.chatIds === false, r;
+    if (!legacy) { r = await sendRpc({ p_body: body, p_topic: topic || 'general', p_client_id: cid }); if (!r.thrown && noFn(r.error)) { YC.chatIds = false; legacy = true; } else if (!r.thrown && !r.error) YC.chatIds = true; }
+    if (legacy) r = await sendRpc({ p_body: body, p_topic: topic || 'general' });
+    if (r.thrown) return { ok: false, code: 'uncertain', legacy };   // no answer: the message may have been stored
+    if (r.error) return { ok: false, code: /fetch|network|timeout|abort|load failed/i.test(String(r.error.message || '')) ? 'uncertain' : 'error', legacy };
+    const s = String(r.data || '');
+    return s.startsWith('ok:') ? { ok: true, id: Number(s.slice(3)), legacy } : { ok: false, code: s, legacy };
+  };
+  // exact status of one attempt: { ok:true, stored:true|false } | { ok:false } (unknown) | { ok:false, legacy:true } (cannot be known)
+  YC.chatStatus = async cid => {
+    const u = await ensureUser(); if (!u || !cid) return { ok: false };
+    let r; try { r = await sb.rpc('my_message_status', { p_client_id: cid }); } catch (_) { return { ok: false }; }
+    if (r.error) { if (noFn(r.error)) { YC.chatIds = false; return { ok: false, legacy: true }; } return { ok: false }; }
+    const s = String(r.data || ''); if (s.startsWith('ok:')) return { ok: true, stored: true, id: Number(s.slice(3)) };
+    return s === 'missing' ? { ok: true, stored: false } : { ok: false };
   };
 
   // ---- loyalty points (Phase 6, migration 10, D-018): read only. Balance from my_loyalty(), own ledger rows (RLS). ----
