@@ -12,7 +12,9 @@ const isAdmin = () => db.admin !== false;
 // H5 failure hooks: db.fail[table] / db.failRpc[name] = 'net' (no answer) or 'denied' (expired sign-in / no access);
 // db.noMatch = an update that matches no row (as row-level security does). An update answers .select() with the rows it changed.
 const failed = (kind, what) => Promise.resolve({ data: null, error: kind === 'denied' ? { message: 'permission denied for ' + what, code: '42501' } : { message: 'Failed to fetch' } });
-const done = res => { const p = Promise.resolve(res); p.select = () => Promise.resolve(res.error ? res : { data: res.rows || [], error: null }); return p; };
+const done = res => { const later = v => (db.writeDelay ? new Promise(r => setTimeout(() => r(v), db.writeDelay)) : Promise.resolve(v));   // retest: slow writes
+  if (db.writeFail) res = { data: null, error: { message: db.writeFail } };
+  const p = later(res); p.select = () => later(res.error ? res : { data: res.rows || [], error: null }); return p; };
 
 function query(table) {
   let rows = (db[table] || []).slice(); let upd = null;
@@ -34,7 +36,8 @@ function query(table) {
       }
       rows = rows.filter(r => r[c] === v); return q;
     },
-    then(res, rej) { calls.push(['from', table]); const f = (db.fail || {})[table]; if (f) return failed(f, table).then(res, rej); return Promise.resolve({ data: JSON.parse(JSON.stringify(rows)), error: null }).then(res, rej); },
+    then(res, rej) { calls.push(['from', table]); const dl = (db.delay || {})[table]; if (dl && !this.__d) { this.__d = 1; return new Promise(r => setTimeout(r, dl)).then(() => this.then(res, rej)); }   // retest: slow list
+      const f = (db.fail || {})[table]; if (f) return failed(f, table).then(res, rej); return Promise.resolve({ data: JSON.parse(JSON.stringify(rows)), error: null }).then(res, rej); },
   };
   return q;
 }

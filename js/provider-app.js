@@ -60,27 +60,32 @@ function login(msg = '') {
 
 // H5: each list remembers when it last loaded. A failed read keeps the rows already shown; a list that never
 // loaded shows an error, never "nothing here"; a refused read (expired sign-in, no access) says so.
-const LS = { ok: {}, fail: {}, denied: {} };
+const LS = { ok: {}, fail: {}, denied: {}, pending: {} };   // pending: being read now (retest H5)
 const isDenied = e => !!e && (['42501', 'PGRST301', 'PGRST302'].includes(e.code) || [401, 403].includes(e.status) || /jwt|permission denied|not authori[sz]ed/i.test(e.message || ''));
 const settle = p => Promise.resolve(p).then(r => r || { data: null, error: { message: 'no answer' } }, e => ({ data: null, error: { message: String((e && e.message) || e || 'network') } }));
 function took(key, r, okShape) {
+  delete LS.pending[key];
   if (r && !r.error && okShape(r.data)) { LS.ok[key] = Date.now(); delete LS.fail[key]; delete LS.denied[key]; return true; }
   LS.fail[key] = 1; if (isDenied(r && r.error)) LS.denied[key] = 1; else delete LS.denied[key]; return false;
 }
 const arr = d => Array.isArray(d);
 async function loadBookings() {
+  LS.pending.bk = 1;
   const r = await settle(sb.from('bookings').select('id,title,subtitle,scheduled_for,total_egp,status,visitor_name,meeting_point,provider_note,created_at,accepted_at,completed_at,slot_id').order('created_at', { ascending: false }).limit(300));
   if (took('bk', r, arr)) BK = r.data;
 }
 async function loadServices() {
+  LS.pending.sv = 1;
   const r = await settle(sb.from('provider_services').select('id,title_en,title_ar,duration_min,price_egp,active,sort').eq('provider_id', ME.id).order('sort').order('created_at'));
   if (took('sv', r, arr)) SV = r.data;
 }
 async function loadSlots() {
+  LS.pending.sl = 1;
   const r = await settle(sb.from('availability_slots').select('id,starts_at,ends_at,capacity,open').eq('provider_id', ME.id).gte('ends_at', new Date().toISOString()).order('starts_at').limit(500));
   if (took('sl', r, arr)) SL = r.data;
 }
 async function loadDocs() {
+  LS.pending.app = 1; LS.pending.docs = 1;
   const [a, d] = await Promise.all([settle(sb.rpc('my_provider_application')),
     settle(sb.from('provider_documents').select('id,kind,status,review_note,file_name,created_at').order('created_at', { ascending: false }).limit(100))]);
   if (took('app', a, () => true)) APP = a.data || null;   // null = no application (an answer, not a failure)
@@ -90,16 +95,19 @@ const hhmm = ms => new Date(ms).toLocaleTimeString(LOCALES[L], { timeZone: TZ, h
 // The list, its stale note, or an honest "not loaded" in place of an empty state.
 function listOr(key, has, body, emptyKey) {
   const retry = `<button class="btn sec sm" data-reload="1" style="margin-top:8px">${t('ldRetry')}</button>`;
+  if (LS.pending[key] && !LS.ok[key]) return `<div class="empty" role="status" aria-busy="true">${t('ldLoading')}</div>`;
   if (LS.fail[key] && !LS.ok[key]) return `<div class="empty" role="alert">${LS.denied[key] ? t('ldDenied') : t('ldFail')}<br>${retry}</div>`;
+  const refreshing = LS.pending[key] ? `<p class="xs muted" role="status" style="margin:0 0 8px">${t('ldRefreshing')}</p>` : '';
   const stale = LS.fail[key] ? `<p class="xs" role="status" style="margin:0 0 8px">${LS.denied[key] ? t('ldDenied') : t('ldStale', { t: hhmm(LS.ok[key]) })} ${retry}</p>` : '';
-  return stale + (has ? body : `<div class="empty">${t(emptyKey)}</div>`);
+  return refreshing + stale + (has ? body : `<div class="empty">${t(emptyKey)}</div>`);
 }
 function whoUnknown() {
   root.innerHTML = `<div class="card" role="alert" style="margin-top:30px"><h2 style="margin:0 0 6px">${t('ldWho')}</h2><p class="small muted">${t('ldWhoD')}</p>
   ${LS.denied.who || LS.denied.app ? `<p class="small">${t('ldDenied')}</p>` : ''}<button class="btn" id="who-retry" style="width:100%;margin-top:10px">${t('ldRetry')}</button></div>`;
   document.getElementById('who-retry').onclick = () => start();
 }
-const load = () => Promise.all([loadBookings(), loadServices(), loadSlots(), loadDocs()]);
+// retest H5: each list commits and redraws as soon as it answers (a slow list never holds the others back)
+const load = () => Promise.all([loadBookings, loadServices, loadSlots, loadDocs].map(f => f().then(() => { if (ME && !busy()) render(); })));
 
 async function start() {
   const { data } = await sb.auth.getSession();
@@ -112,6 +120,7 @@ async function start() {
   if (!took('who', who, arr)) return whoUnknown();
   ME = who.data[0] || null;
   if (!ME) { await loadDocs(); renderApplicant(); return; }
+  render();   // Loading states first
   await load(); render();
   ch = sb.channel('prov-' + ME.id).on('postgres_changes', { event: '*', schema: 'public', table: 'bookings', filter: 'provider_id=eq.' + ME.id }, async p => {
     if (p.eventType === 'INSERT') { toast(t('st_confirmed')); try { navigator.vibrate && navigator.vibrate([200, 100, 200]); } catch (_) {} }
@@ -135,7 +144,7 @@ function requestsView() {
   const m0 = new Date(); m0.setDate(1); m0.setHours(0, 0, 0, 0);
   const earned = BK.filter(b => b.status === 'completed' && new Date(b.completed_at || b.created_at) >= m0).reduce((a, b) => a + (b.total_egp || 0), 0);
   const list = BK.filter(groups[tab]);
-  const nk = n => (LS.ok.bk ? num(n) : '—');
+  const nk = n => (LS.ok.bk ? num(n) : LS.pending.bk ? '…' : '—');
   return `<div class="kpis"><div class="kpi"><div class="n">${nk(BK.filter(groups.new).length)}</div><div class="xs muted">${t('kNew')}</div></div><div class="kpi"><div class="n">${nk(BK.filter(groups.up).length)}</div><div class="xs muted">${t('kUp')}</div></div><div class="kpi"><div class="n ltr" style="font-size:18px">${LS.ok.bk ? egp(earned) : '—'}</div><div class="xs muted">${t('kMonth')}</div></div></div>
   <div class="tabs">${['new', 'up', 'now', 'done'].map(k => `<button class="tab ${tab === k ? 'on' : ''}" aria-pressed="${tab === k}" data-tab="${k}">${t('t_' + k)} (${nk(BK.filter(groups[k]).length)})</button>`).join('')}</div>${LS.ok.bk ? `<p class="xs muted" style="margin:0 0 8px">${t('ldChecked', { t: hhmm(LS.ok.bk) })}</p>` : ''}
   ${listOr('bk', list.length, list.map(card).join(''), 'none')}
@@ -223,7 +232,7 @@ function applyView() {
 }
 
 function renderApplicant() {
-  if (!LS.ok.app) return whoUnknown();   // never offer to apply on an unanswered lookup
+  if (!LS.ok.app || LS.fail.app || LS.pending.app) return whoUnknown();   // only the LATEST lookup may open the form (retest)   // never offer to apply on an unanswered lookup
   root.innerHTML = APP ? `<div style="margin-top:16px">${docsView()}</div>` : applyView();
 }
 
@@ -235,9 +244,8 @@ async function sendApplication(e) {
   const btn = e.submitter || document.querySelector('#appf [type=submit]'); btn.disabled = true;
   try {
     const { error } = await sb.from('provider_applications').insert(a);
-    if (error) { msg.textContent = t('e_app_generic'); return; }
-  } catch (_) { msg.textContent = t('e_app_generic'); return; }
-  finally { btn.disabled = false; }
+    if (error) { btn.disabled = false; msg.textContent = t('e_app_generic'); return; }   // refused: not stored, the form stays
+  } catch (_) { /* no answer: it may be stored. Never offer the form again before the server has been asked (retest) */ }
   await loadDocs();
   if (LS.ok.app && APP) { toast(t('appSent')); renderApplicant(); return; }
   // stored or not, the server has not shown it yet: no "sent" and no second form (that could make a duplicate)

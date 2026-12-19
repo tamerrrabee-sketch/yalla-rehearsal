@@ -38,7 +38,7 @@ const sosAlert = x => {
 let D = { sos: [], reports: [], bookings: [], apps: [], reviews: [], care: [], providers: [], errors: [], docs: [], comms: [], tips: [], owners: [], alerts: [], threads: [] };
 // H5: what each list last loaded. A failed refresh keeps the rows already shown and says so; a list that never loaded
 // shows an error, never "none". LS.ok[key] = time of the last good read; LS.fail / LS.denied = keys whose last read failed.
-const LS = { at: 0, ok: {}, fail: {}, denied: {} };
+const LS = { at: 0, ok: {}, fail: {}, denied: {}, pending: {} };
 const isDenied = e => !!e && (['42501', 'PGRST301', 'PGRST302'].includes(e.code) || [401, 403].includes(e.status) || /jwt|permission denied|not authori[sz]ed/i.test(e.message || ''));
 const hhmm = ms => new Date(ms).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
 const LIST_NAME = { sos: 'SOS', reports: 'complaints', bookings: 'bookings', apps: 'provider applications', reviews: 'reviews', care: 'care requests', providers: 'providers', errors: 'app errors', docs: 'documents', comms: 'commissions', tips: 'visitor tips', owners: 'case owners', alerts: 'alerts', threads: 'messages' };
@@ -89,30 +89,39 @@ async function start() {
   if (aerr || (ok !== true && ok !== false)) return accessUnknown(u.email);   // H5: a failed check is not a "no"
   if (!ok) { await sb.auth.signOut(); return login(`${u.email} is not on the Yalla team list yet. Ask the project owner to add it in Supabase (table: admins).`); }
   document.getElementById('who').textContent = u.email; const out = document.getElementById('out'); out.hidden = false; out.onclick = async () => { await sb.auth.signOut(); login(); };
-  await load(); render();
+  render();   // Loading states first
+  await load(softRender); render();
   sb.channel('team').on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'sos_events' }, async () => { toast('New SOS event recorded'); await load(); if (!panel) render(); }).subscribe();
   setInterval(async () => { const ae = document.activeElement; if (paused || panel || (ae && root.contains(ae) && /INPUT|TEXTAREA|SELECT/.test(ae.tagName))) return; await load(); render(); }, 30000);
 }
 
-async function load() {
+// Retest H5: every list is read on its own and committed as soon as it answers (one slow list never holds the others
+// back); LS.pending marks lists still being read, so the screen shows Loading / Refreshing instead of an old or empty view.
+async function load(onEach) {
   const settle = p => Promise.resolve(p).then(r => r || { data: null, error: { message: 'no answer' } }, e => ({ data: null, error: { message: String((e && e.message) || e || 'network') } }));
   const q = (t, o = 'created_at', n = 200) => settle(sb.from(t).select('*').order(o, { ascending: false }).limit(n));
-  const [s, r, b, a, v, c, p, pp, er, dc, cm, tp] = await Promise.all([q('sos_events'), q('reports'), q('bookings'), q('provider_applications'), q('reviews'), q('care_requests'),
-    settle(sb.from('providers').select('*').order('name')), settle(sb.from('provider_private').select('*')), settle(sb.from('client_errors').select('*').gte('created_at', new Date(Date.now() - 14 * 86400000).toISOString()).order('created_at', { ascending: false }).limit(ERR_LIMIT)), q('provider_documents', 'created_at', 500), q('booking_commissions', 'created_at', 500), q('community_tips', 'created_at', 500)]);
-  const [th, ow, al] = await Promise.all([settle(sb.rpc('team_threads')), settle(sb.from('case_owners').select('*')), settle(sb.rpc('team_alerts_list'))]);
-  if (chat.open) { const tt = await settle(sb.rpc('team_thread', { p_user: chat.open })); if (!tt.error && tt.data) chat.rows = tt.data; }
-  const now = Date.now();
+  let fresh = false;
   const take = (key, res, map) => {
-    if (res && !res.error && Array.isArray(res.data)) { D[key] = map ? map(res.data) : res.data; LS.ok[key] = now; delete LS.fail[key]; delete LS.denied[key]; return true; }
+    delete LS.pending[key];
+    if (res && !res.error && Array.isArray(res.data)) { D[key] = map ? map(res.data) : res.data; LS.ok[key] = Date.now(); delete LS.fail[key]; delete LS.denied[key]; fresh = true; return true; }
     LS.fail[key] = 1; if (isDenied(res && res.error)) LS.denied[key] = 1; else delete LS.denied[key]; return false;   // keep what was there
   };
-  take('sos', s); take('reports', r); take('bookings', b); take('apps', a); take('reviews', v); take('care', c); take('errors', er); take('docs', dc); take('comms', cm); take('tips', tp);
-  take('threads', th); take('owners', ow); take('alerts', al);
-  const oldPriv = Object.fromEntries((D.providers || []).map(x => [x.id, x]));
-  const privOk = pp && !pp.error && Array.isArray(pp.data), priv = privOk ? pp.data : [];
-  take('providers', p, rows => rows.map(x => Object.assign({}, privOk ? priv.find(y => y.provider_id === x.id) || {} : oldPriv[x.id] || {}, x, { id: x.id })));
-  if (!privOk) { LS.fail.providers = 1; if (isDenied(pp && pp.error)) LS.denied.providers = 1; }
-  if (Object.keys(LS.ok).some(k => LS.ok[k] === now)) LS.at = now;
+  const step = (key, pr, map) => pr.then(res => { take(key, res, map); if (onEach) onEach(); });
+  const lists = { sos: q('sos_events'), reports: q('reports'), bookings: q('bookings'), apps: q('provider_applications'), reviews: q('reviews'), care: q('care_requests'),
+    errors: settle(sb.from('client_errors').select('*').gte('created_at', new Date(Date.now() - 14 * 86400000).toISOString()).order('created_at', { ascending: false }).limit(ERR_LIMIT)),
+    docs: q('provider_documents', 'created_at', 500), comms: q('booking_commissions', 'created_at', 500), tips: q('community_tips', 'created_at', 500),
+    threads: settle(sb.rpc('team_threads')), owners: settle(sb.from('case_owners').select('*')), alerts: settle(sb.rpc('team_alerts_list')) };
+  Object.keys(lists).concat('providers').forEach(k => { LS.pending[k] = 1; });
+  const provs = Promise.all([settle(sb.from('providers').select('*').order('name')), settle(sb.from('provider_private').select('*'))]).then(([p, pp]) => {
+    const oldPriv = Object.fromEntries((D.providers || []).map(x => [x.id, x]));
+    const privOk = pp && !pp.error && Array.isArray(pp.data), priv = privOk ? pp.data : [];
+    take('providers', p, rows => rows.map(x => Object.assign({}, privOk ? priv.find(y => y.provider_id === x.id) || {} : oldPriv[x.id] || {}, x, { id: x.id })));
+    if (!privOk) { LS.fail.providers = 1; if (isDenied(pp && pp.error)) LS.denied.providers = 1; }
+    if (onEach) onEach();
+  });
+  const chatRead = chat.open ? settle(sb.rpc('team_thread', { p_user: chat.open })).then(tt => { if (!tt.error && tt.data) chat.rows = tt.data; }) : Promise.resolve();
+  await Promise.all([...Object.entries(lists).map(([k, pr]) => step(k, pr)), provs, chatRead]);
+  if (fresh) LS.at = Date.now();
 }
 
 const sel = (table, id, cur, opts, label) => `<select data-t="${table}" data-id="${esc(id)}" aria-label="${esc(label)}">${opts.map(o => `<option ${o === cur ? 'selected' : ''}>${o}</option>`).join('')}</select>`;
@@ -269,9 +278,11 @@ const VIEWS = {
     const mx = Math.max(1, ...days.map(d => d.n)), W = 560, H = 150, bw = W / 14;
     const chart = `<svg viewBox="0 0 ${W} ${H + 24}" width="100%" role="img" aria-label="Bookings per day, last 14 days">${days.map((d, i) => { const h = Math.round((H - 20) * d.n / mx); return `<rect x="${i * bw + 6}" y="${H - h}" width="${bw - 12}" height="${h}" rx="4" fill="#0E6E6B"><title>${d.k}: ${d.n}</title></rect>${d.n ? `<text x="${i * bw + bw / 2}" y="${H - h - 5}" font-size="11" text-anchor="middle" fill="#13202B">${d.n}</text>` : ''}<text x="${i * bw + bw / 2}" y="${H + 16}" font-size="10" text-anchor="middle" fill="#5A6670">${d.k.slice(8)}</text>`; }).join('')}<line x1="0" x2="${W}" y1="${H}" y2="${H}" stroke="#E6E0D4"/></svg>`;
     const types = {}; r30.forEach(x => types[x.type] = (types[x.type] || 0) + 1); const top = Object.entries(types).sort((a, b) => b[1] - a[1]).slice(0, 3);
-    const row = (l, v) => `<tr><td>${l}</td><td><b>${v}</b></td></tr>`;
-    return `<div class="tabs" style="margin:0 0 10px">${[7, 30, 90].map(n => `<button class="tab ${range === n ? 'on' : ''}" data-range="${n}" aria-pressed="${range === n}">Last ${n} days</button>`).join('')}</div><table><tr><th>Last ${range} days</th><th></th></tr>${row('Bookings', b30.length)}${row('Booked value (not cancelled)', egp(rev))}${row('Cancelled bookings', cancel)}${row('Complaints per booking', rate)}${row('Average rating', avg + (v30.length ? ` (${v30.length})` : ''))}${row('SOS alerts', s30.length)}${row('Care requests', c30.length)}${row('Provider applications', a30.length)}${row('Top complaint types', top.length ? top.map(([k, n]) => esc(REPORT_TYPES[k] || k) + ' (' + n + ')').join(', ') : '—')}</table>
-    <h2 class="h">Bookings per day, last 14 days</h2><div style="background:#fff;border:1px solid var(--line);border-radius:16px;padding:12px">${chart}</div>`; },
+    // retest H5: a figure that depends on a list that did not load is '—', never a computed 0
+    const row = (l, v, ...deps) => `<tr><td>${l}</td><td><b>${deps.some(d => !known(d)) ? (deps.some(d => LS.pending[d]) ? '…' : '—') : v}</b></td></tr>`;
+    const miss = ['bookings', 'reports', 'care', 'sos', 'apps', 'reviews'].filter(x => !known(x));
+    return (miss.length ? `<p class="stalebar" role="status">Not loaded: ${miss.map(x => LIST_NAME[x] || x).join(', ')}. Figures that depend on them show — (… while loading).</p>` : '') + `<div class="tabs" style="margin:0 0 10px">${[7, 30, 90].map(n => `<button class="tab ${range === n ? 'on' : ''}" data-range="${n}" aria-pressed="${range === n}">Last ${n} days</button>`).join('')}</div><table><tr><th>Last ${range} days</th><th></th></tr>${row('Bookings', b30.length, 'bookings')}${row('Booked value (not cancelled)', egp(rev), 'bookings')}${row('Cancelled bookings', cancel, 'bookings')}${row('Complaints per booking', rate, 'bookings', 'reports')}${row('Average rating', avg + (v30.length ? ` (${v30.length})` : ''), 'reviews')}${row('SOS alerts', s30.length, 'sos')}${row('Care requests', c30.length, 'care')}${row('Provider applications', a30.length, 'apps')}${row('Top complaint types', top.length ? top.map(([k, n]) => esc(REPORT_TYPES[k] || k) + ' (' + n + ')').join(', ') : '—', 'reports')}</table>
+    <h2 class="h">Bookings per day, last 14 days</h2><div style="background:#fff;border:1px solid var(--line);border-radius:16px;padding:12px">${known('bookings') ? chart : '<p class="muted">Bookings have not loaded, so there is no chart.</p>'}</div>`; },
   sosmap: () => `<div id="sosmap" style="height:520px;border-radius:16px;border:1px solid var(--line)"></div><p class="xs muted">${D.sos.filter(x => x.lat).length} SOS alerts with a location. Red = new, orange = contacted, grey = closed.</p>`,
   providers: () => {
     const p0 = panel && panel.type === 'unverify' ? D.providers.find(p => p.id === panel.id) : null;
@@ -304,16 +315,25 @@ function staleBar() {
   return `<div class="stalebar" role="alert">${other.length ? `<p>Could not refresh: ${other.map(k => LIST_NAME[k] || k).join(', ')}. ${LS.at ? `Rows shown are from the last good check; nothing was removed.` : 'Nothing has loaded yet.'}</p>` : ''}${den.length ? `<p>Your sign-in has no access to: ${den.map(k => LIST_NAME[k] || k).join(', ')}. Sign out and in again, or ask the owner to check the team list.</p>` : ''}<button class="btn sm" id="rl">Try again</button></div>`;
 }
 function tabBody() {
-  const ks = TAB_KEYS[tab] || [], never = ks.filter(k => LS.fail[k] && !LS.ok[k]);
+  const ks = TAB_KEYS[tab] || [];
+  if (ks.some(k => LS.pending[k] && !LS.ok[k])) return `<div class="empty" role="status" aria-busy="true">Loading this list…</div>`;
+  const never = ks.filter(k => LS.fail[k] && !LS.ok[k]);
   if (never.length) return `<div class="empty" role="alert">${never.some(k => LS.denied[k]) ? 'Your sign-in has no access to this list.' : 'This list has not loaded.'} It is not shown as empty because it may not be. <button class="btn sm" id="rl2">Try again</button></div>`;
   const stale = ks.filter(k => LS.fail[k] && LS.ok[k]);
-  return (stale.length ? `<p class="xs" role="status">Not refreshed since ${hhmm(Math.min(...stale.map(k => LS.ok[k])))}. Showing the rows loaded then.</p>` : '') + VIEWS[tab]();
+  const refreshing = ks.some(k => LS.pending[k]) ? `<p class="xs" role="status">Refreshing…</p>` : '';
+  return refreshing + (stale.length ? `<p class="xs" role="status">Not refreshed since ${hhmm(Math.min(...stale.map(k => LS.ok[k])))}. Showing the rows loaded then.</p>` : '') + VIEWS[tab]();
 }
+// re-render as lists arrive, unless the team member is typing or a panel is open
+function softRender() { const ae = document.activeElement; if (panel || (ae && root.contains(ae) && /INPUT|TEXTAREA|SELECT/.test(ae.tagName))) return; render(); }
+// a figure from a list that has not loaded is unknown ('—'), or '…' while it is still being read; never a 0
+const known = key => !!LS.ok[key];
+const kv = (key, num) => (known(key) ? num : LS.pending[key] ? '…' : '—');
 function render() {
   const n = { sos: D.sos.filter(x => x.status === 'new').length, reports: D.reports.filter(x => x.status === 'open').length, apps: D.apps.filter(x => (x.status || 'new') === 'new').length, docs: D.docs.filter(x => x.status === 'pending').length, tips: D.tips.filter(x => x.status === 'pending').length };
   const rev = D.reviews.length ? (D.reviews.reduce((a, x) => a + x.stars, 0) / D.reviews.length).toFixed(1) : '—';
-  const k = (id, label, num, alert) => `<button class="kpi ${alert ? 'alert' : ''}" data-tab="${id}"><span class="l">${label}</span><span class="n">${num}</span></button>`;
-  root.innerHTML = `<main><div class="kpis">${k('sos', 'Open SOS alerts', n.sos, n.sos > 0)}${k('reports', 'Open complaints', n.reports, n.reports > 0)}${k('bookings', 'Bookings', D.bookings.filter(x => x.status !== 'cancelled').length)}${k('care', 'New care requests', D.care.filter(x => x.status === 'new').length, D.care.some(x => x.status === 'new'))}${k('apps', 'New provider applications', n.apps)}${k('docs', 'Documents to check', n.docs)}${k('tips', 'Tips to check', n.tips)}${k('msgs', 'Unread visitor messages', (D.threads || []).reduce((a, x) => a + (x.unread || 0), 0), (D.threads || []).some(x => x.unread))}${k('reviews', 'Average rating', rev)}</div>
+  const k = (id, label, num, alert, src = id) => { const v = kv(src, num), unk = !known(src);
+    return `<button class="kpi ${alert && !unk ? 'alert' : ''}" data-tab="${id}"${unk ? ` aria-label="${esc(label)}: ${LS.pending[src] ? 'loading' : 'unknown, the list did not load'}"` : ''}><span class="l">${label}</span><span class="n">${v}</span></button>`; };
+  root.innerHTML = `<main><div class="kpis">${k('sos', 'Open SOS alerts', n.sos, n.sos > 0)}${k('reports', 'Open complaints', n.reports, n.reports > 0)}${k('bookings', 'Bookings', D.bookings.filter(x => x.status !== 'cancelled').length)}${k('care', 'New care requests', D.care.filter(x => x.status === 'new').length, D.care.some(x => x.status === 'new'))}${k('apps', 'New provider applications', n.apps)}${k('docs', 'Documents to check', n.docs)}${k('tips', 'Tips to check', n.tips)}${k('msgs', 'Unread visitor messages', (D.threads || []).reduce((a, x) => a + (x.unread || 0), 0), (D.threads || []).some(x => x.unread), 'threads')}${k('reviews', 'Average rating', rev)}</div>
   <div class="tabs">${[['overview', 'Overview'], ['sos', 'SOS', n.sos], ['sosmap', 'SOS map'], ['reports', 'Complaints', n.reports], ['care', 'Care requests', D.care.filter(x => x.status === 'new').length], ['bookings', 'Bookings'], ['apps', 'Provider applications', n.apps], ['docs', 'Documents', n.docs], ['tips', 'Visitor tips', n.tips], ['msgs', 'Messages', (D.threads || []).reduce((a, x) => a + (x.unread || 0), 0)], ['alerts', 'Alerts for visitors', (D.alerts || []).filter(a => !a.withdrawn_at && new Date(a.ends_at) > new Date()).length], ['points', 'Loyalty points'], ['providers', 'Providers'], ['reviews', 'Ratings'], ['errors', 'App errors', D.errors.filter(x => Date.now() - new Date(x.created_at) < 86400000).length]].map(([id, l, c]) => `<button class="tab ${tab === id ? 'on' : ''}" data-tab="${id}" aria-pressed="${tab === id}">${l}${c ? ` (${c})` : ''}</button>`).join('')}<button class="tab" id="rf">↻ Refresh</button></div>
   <div class="tabs" style="margin-top:0"><input id="fq" placeholder="Filter this table…" aria-label="Filter this table" value="${esc(filterQ)}" class="filter"><button class="tab" id="csv">⬇ CSV</button><button class="tab" id="prt">Print</button><button class="tab ${paused ? 'on' : ''}" id="pz">${paused ? '▶ Resume auto-refresh' : 'Pause auto-refresh'}</button></div>
   ${lateCases() ? `<p class="latebar" role="alert">${lateCases()} case${lateCases() > 1 ? 's are' : ' is'} past the reply-by time (complaints, care requests, messages). Assign an owner and reply.</p>` : ''}${staleBar()}<div id="tv">${tabBody()}</div><p class="xs muted" style="margin-top:14px">${LS.at ? `Last checked ${hhmm(LS.at)}. ` : ''}Keys: R refresh. Updates every 30 seconds unless paused or a form is open. New SOS alerts appear instantly while this page is open, and as phone notifications in the ntfy app.</p></main>`;
@@ -421,9 +441,9 @@ function wire() {
       if (x) x.commission_pct = pct; toast(pct == null ? 'Saved: no commission rate (new bookings get no record).' : `Saved: ${pct} % on new bookings. Not charged.`); return;
     }
     const c = e.target.closest('[data-prov]');
-    if (c) { const { data: rw, error: e0 } = await sb.from('providers').update({ [c.dataset.f]: c.checked }).eq('id', c.dataset.prov).select('id'); const error = e0 || ((rw || []).length !== 1 ? { message: 'not confirmed' } : null); if (error) { toast(codeText('error:' + error.message)); c.checked = !c.checked; } else { const x = D.providers.find(y => y.id === c.dataset.prov); if (x) x[c.dataset.f] = c.checked; toast('Saved'); } return; }
+    if (c) { c.disabled = true; const { data: rw, error: e0 } = await sb.from('providers').update({ [c.dataset.f]: c.checked }).eq('id', c.dataset.prov).select('id').then(x => x, e => ({ data: null, error: { message: String(e && e.message || e) } })); c.disabled = false; /* retest: one write at a time; no answer = not saved */ const error = e0 || ((rw || []).length !== 1 ? { message: 'not confirmed' } : null); if (error) { toast(codeText('error:' + error.message)); c.checked = !c.checked; } else { const x = D.providers.find(y => y.id === c.dataset.prov); if (x) x[c.dataset.f] = c.checked; toast('Saved'); } return; }
     const s = e.target.closest('select[data-t]');
-    if (s) { const { data: rw, error: e0 } = await sb.from(s.dataset.t).update({ status: s.value }).eq('id', s.dataset.id).select('id'); const error = e0 || ((rw || []).length !== 1 ? { message: 'not confirmed' } : null);
+    if (s) { s.disabled = true; const { data: rw, error: e0 } = await sb.from(s.dataset.t).update({ status: s.value }).eq('id', s.dataset.id).select('id').then(x => x, e => ({ data: null, error: { message: String(e && e.message || e) } })); s.disabled = false; const error = e0 || ((rw || []).length !== 1 ? { message: 'not confirmed' } : null);
       toast(error ? (e0 ? codeText('error:' + e0.message) : 'Not saved: the server did not confirm the change. Try again.') : 'Saved'); if (!error) { await load(); render(); } else { const old = (D[{ provider_applications: 'apps', reports: 'reports', care_requests: 'care', sos_events: 'sos', bookings: 'bookings' }[s.dataset.t]] || []).find(y => String(y.id) === s.dataset.id); if (old && old.status) s.value = old.status; } }
   });
   root.addEventListener('click', async e => {
