@@ -390,10 +390,12 @@ document.addEventListener('click',async e=>{const el=e.target.closest('[data-act
  case 'resetAll':{if(!LIVE.rsAsk){LIVE.rsAsk=1;render();setTimeout(()=>{const b=document.querySelector('[data-act=resetAll]');if(b)b.focus()},0);break}LIVE.rsAsk=0;
   // H1: queued sends go with the rest; the sign-in is kept and the visitor is told which. Nothing is reported as
   // cleared unless storage confirms it (queue gone, and the app data either gone or replaced by the fresh state).
+  // Retest 2: unsent team-chat text (drafts and unconfirmed messages) is part of what this phone holds. It is removed
+  // first and read back; if it stays, nothing is reported as cleared and nothing else is touched, so Try again works.
+  if(!clearChatLocal()){toast(t('rs9Fail'));render();break}
   const cl=window.YC&&YC.clearLocal?YC.clearLocal():(()=>{try{localStorage.removeItem('yalla-outbox');return {ok:localStorage.getItem('yalla-outbox')===null}}catch(_){return {ok:false}}})();
   let keyGone=false;if(cl.ok){try{localStorage.removeItem(KEY);keyGone=localStorage.getItem(KEY)===null}catch(_){keyGone=false}}
   if(!cl.ok||!keyGone){toast(t('rs9Fail'));render();break}
-  try{Object.keys(sessionStorage).filter(k=>k.startsWith('yalla-tc-draft:')).forEach(k=>sessionStorage.removeItem(k))}catch(_){}   // unsent team-chat drafts go too (H8B)
   LIVE.undoDoc=null;LIVE.shared=null;S=Object.assign(JSON.parse(JSON.stringify({lang:S.lang,onboarded:false,profile:{name:'',nationality:'DE',purpose:'ancient',who:'solo',budget:'mid',access:false,arrive:'',days:3,interests:['history','food']},currency:'EUR',itin:defaultItin,bookings:[],reports:[],visa:{},depart:{},care:{step:0,hospital:null}})));save();stack=[];view={name:'welcome',p:{}};render();
   toast((cl.signedIn?t('rs9DoneAcct',{e:cl.email}):cl.guest?t('rs9DoneGuest'):t('rs9DoneOff'))+(cl.sending?' '+t('rs9Sending',{n:cl.sending}):''));break}
  }
@@ -1231,6 +1233,9 @@ function swHas(urls){const sw=navigator.serviceWorker&&navigator.serviceWorker.c
  return new Promise(res=>{const ch=new MessageChannel(),to=setTimeout(()=>res(null),3000);ch.port1.onmessage=e=>{clearTimeout(to);res(e.data&&Array.isArray(e.data.held)?e.data.held:null)};
   try{sw.postMessage({type:'yalla-has',urls:urls.map(u=>new URL(u,location.href).href)},[ch.port2])}catch(_){clearTimeout(to);res(null)}})}
 function lazyErr(name){return topbar(t('lz9T'))+`<main class="stack"><div class="card stack" role="alert" style="gap:10px"><p>${t('lz9D')}</p><div class="row wrap" style="gap:8px"><button class="btn" data-act="xLazyRetry" data-v="${esc(name)}">${t('lz9Retry')}</button><button class="btn sec" data-act="xLazyReload">${t('lz9Reload')}</button></div></div></main>`}
+function clearChatLocal(){let ks;try{ks=Object.keys(sessionStorage)}catch(_){return true}   // no session storage: nothing could be stored there
+ const mine=k=>k.startsWith('yalla-tc-');ks.filter(mine).forEach(k=>{try{sessionStorage.removeItem(k)}catch(_){}});
+ try{return !Object.keys(sessionStorage).some(mine)}catch(_){return false}}
 function __lazyView(name,load){let p=null,err=null;
  // retest: a screen file that never answers counts as failed after LAZY_DEADLINE (Try again / Reload); if it arrives
  // later the screen simply opens

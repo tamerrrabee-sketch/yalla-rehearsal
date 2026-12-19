@@ -160,6 +160,23 @@ async def main():
         check('Cleared from this phone' in msg and not await queued(pg), f'clear works once storage recovers ({msg[:80]!r})')
         await pg.reload(); await pg.wait_for_timeout(1500); await flush(pg)
         check(not await rows(pg, 'profiles') and not await queued(pg), 'acknowledged clear survives reload and reconnect')
+        await ctx.close()
+        # 13 (retest 2) unsent team-chat text is part of the verified clear: a refused removal is never "cleared"
+        ctx, pg = await page(b, {'user': A})
+        DRAFTS = "sessionStorage.setItem('yalla-tc-draft:u-a','Synthetic unsent text'); sessionStorage.setItem('yalla-tc-pend:u-a', JSON.stringify({body:'Synthetic unconfirmed',before:0,lastId:3,at:1})); 0"
+        await pg.evaluate(DRAFTS)
+        await pg.evaluate("(()=>{const r=Storage.prototype.removeItem;window.__rmOrig=r;Storage.prototype.removeItem=function(k){if(this===sessionStorage&&String(k).startsWith('yalla-tc-'))throw new DOMException('denied','SecurityError');return r.call(this,k)}})(); 0")
+        msg = await clear(pg)
+        left = await pg.evaluate("Object.keys(sessionStorage).filter(k=>k.startsWith('yalla-tc-')).length")
+        check('could not be fully cleared' in msg and 'Cleared from this phone' not in msg and left == 2, f'refused chat-draft removal: not reported as cleared ({msg[:100]!r}, left={left})')
+        check(await pg.evaluate("!!localStorage.getItem('yalla-demo-v1')"), 'refused chat-draft removal: nothing else cleared, so Try again is possible')
+        await pg.reload(); await pg.wait_for_timeout(1200)
+        check(await pg.evaluate("sessionStorage.getItem('yalla-tc-draft:u-a')") == 'Synthetic unsent text', 'after reload the app still treats the draft as present (it was never called cleared)')
+        msg = await clear(pg)   # the refusal stub is gone after reload: storage works again
+        left = await pg.evaluate("Object.keys(sessionStorage).filter(k=>k.startsWith('yalla-tc-')).length")
+        check('Cleared from this phone' in msg and left == 0, f'retry clears the chat text and only then says cleared ({msg[:80]!r}, left={left})')
+        await pg.reload(); await pg.wait_for_timeout(1200)
+        check(await pg.evaluate("Object.keys(sessionStorage).filter(k=>k.startsWith('yalla-tc-')).length") == 0, 'cleared chat text stays gone after reload')
         await ctx.close(); await b.close()
     if FAILS:
         print('H1 CHECK FAILED:'); [print(' -', f) for f in FAILS]; sys.exit(1)

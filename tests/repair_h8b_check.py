@@ -25,7 +25,7 @@ async def count_body(pg, body): return await pg.evaluate(f"(__fakeDb.chat||[]).f
 
 # visitor stand-in with failure modes: chatList fail; chatSend 'ok' | 'lost' (stored, answer lost) | 'net' (not stored, no answer) | 'slow' | a refusal code
 VFAKE = r"""
-window.__chat = window.__chat || { rows: [], calls: [], next: 'ok', listFail: false };
+window.__chat = window.__chat || { rows: JSON.parse(sessionStorage.getItem('test-chat-rows') || '[]'), calls: [], next: 'ok', listFail: false };
 window.YC = { enabled: true, user: %s,
   chatList: async () => (__chat.listFail ? { ok: false } : { ok: true, rows: JSON.parse(JSON.stringify(__chat.rows)) }),
   chatSend: async (b, t) => { __chat.calls.push([b, t]); const c = __chat.next;
@@ -137,6 +137,37 @@ async def main():
             await pg.evaluate("__fakeDb.failRpc={}"); await pg.click('#msg-check'); await pg.wait_for_timeout(500)
             check(await count_body(pg, 'Never arrived') == 1 and 'Sent.' in await tv(pg), f'{W} check that finds nothing sends exactly once')
             await ctx.close()
+            # S9 (retest 2) a stored reply whose answer was lost stays "Not confirmed" across a reload: only Check is offered,
+            # and Check tells stored from missing; the outcome of a send that finishes after leaving the thread is kept with it
+            for stored in (True, False):
+                ctx, pg = await A['open_page'](b, width=width, seed={**S, ('lostRpc' if stored else 'failRpc'): {'team_reply': True if stored else 'net'}})
+                await pg.add_init_script("if(sessionStorage.getItem('test-chat'))window.__fakeDb.chat=JSON.parse(sessionStorage.getItem('test-chat'))")
+                await open_thread(pg); body = f'Reload reply {stored}'
+                await pg.fill('#msg-reply', body); await pg.click('#msg-send'); await pg.wait_for_timeout(400)
+                await pg.evaluate("sessionStorage.setItem('test-chat', JSON.stringify(__fakeDb.chat)); 0")
+                await pg.reload(); await pg.wait_for_timeout(900)
+                t = await tv(pg)
+                check('Not confirmed' in t and await pg.locator('#msg-check').count() == 1 and await pg.locator('#msg-send').count() == 0, f'{W} [{"stored" if stored else "missing"}] after reload: still Not confirmed, Check only, no Send ({t[-140:]!r})')
+                await pg.evaluate("__fakeDb.failRpc={}; __fakeDb.lostRpc={}; 0")   # the seed is re-applied on reload; the network is back now
+                n0 = await count_body(pg, body)
+                await pg.click('#msg-check'); await pg.wait_for_timeout(500)
+                n1 = await count_body(pg, body)
+                if stored: check(n0 == 1 and n1 == 1 and 'It had arrived' in await tv(pg), f'{W} stored reply found after reload: no second send ({n0}->{n1})')
+                else: check(n0 == 0 and n1 == 1 and 'Sent.' in await tv(pg), f'{W} missing reply sent exactly once after reload ({n0}->{n1})')
+                check(await pg.evaluate("Object.keys(sessionStorage).filter(k=>k.startsWith('yalla-staff-pend:')).length") == 0, f'{W} pending record removed once resolved')
+                await ctx.close()
+            ctx, pg = await A['open_page'](b, width=width, seed={**S, 'rpcDelay': {'team_reply': 900}})
+            await open_thread(pg); await pg.fill('#msg-reply', 'Finishes while away'); await pg.click('#msg-send'); await pg.wait_for_timeout(100)
+            await pg.click('#msg-back'); await pg.wait_for_timeout(100); await open_thread(pg, 'u-visitor-chat-1'); await pg.wait_for_timeout(1200)
+            check('fever in Luxor' in await pg.inner_text('.thread') and 'Finishes while away' not in await tv(pg), f'{W} a late send result does not change another thread')
+            await pg.click('#msg-back'); await pg.wait_for_timeout(200); await open_thread(pg)
+            check(await pg.locator('#msg-check').count() == 0 and await pg.input_value('#msg-reply') == '' and await count_body(pg, 'Finishes while away') == 1, f'{W} returning after a send that finished while away: no false "Not confirmed", draft cleared')
+            await ctx.close()
+            ctx, pg = await A['open_page'](b, width=width, seed={**S, 'rpcDelay': {'team_reply': 900}, 'lostRpc': {'team_reply': True}})
+            await open_thread(pg); await pg.fill('#msg-reply', 'Lost while away'); await pg.click('#msg-send'); await pg.wait_for_timeout(100)
+            await pg.click('#msg-back'); await pg.wait_for_timeout(1300); await open_thread(pg)
+            check(await pg.locator('#msg-check').count() == 1 and 'Not confirmed' in await tv(pg), f'{W} returning after a send that lost its answer while away: Not confirmed, Check only')
+            await ctx.close()
             # S8 refusal: Not sent, text kept
             ctx, pg = await A['open_page'](b, width=width, seed={**S})
             await open_thread(pg); await pg.fill('#msg-reply', 'x' * 5); await pg.evaluate("__fakeDb.failRpc={team_reply:'denied'}"); await pg.click('#msg-send'); await pg.wait_for_timeout(300)
@@ -194,6 +225,28 @@ async def main():
             check(await pg.locator('.note8').count() == 1, f'{W} hours / not-staff note kept')
             check(await pg.locator('a[href="tel:122"]').count() == 1, f'{W} emergency numbers kept')
             await ctx.close()
+        # (retest 2) visitor: unconfirmed message across reload, and a live account change
+        for stored in (True, False):
+            ctx, pg = await vpage(b, V['GUEST']); await vteam(pg)
+            await pg.evaluate("__chat.next=%s" % json.dumps('lost' if stored else 'net'))
+            body = f'Visitor reload {stored}'
+            await vsend(pg, body)
+            await pg.evaluate("sessionStorage.setItem('test-chat-rows', JSON.stringify(__chat.rows)); 0")
+            await pg.reload(); await pg.wait_for_timeout(900); await pg.evaluate(VFAKE % V['GUEST']); await vteam(pg)
+            check('Not confirmed' in await vlog(pg) and await pg.locator('[data-act=tcCheck]').count() == 1, f'[visitor {"stored" if stored else "missing"}] after reload: still Not confirmed with Check')
+            await pg.click('#tc8-form [type=submit]'); await pg.wait_for_timeout(400)   # the main button also checks first
+            n = await pg.evaluate("__chat.rows.filter(m=>m.body===%s).length" % json.dumps(body))
+            calls = await pg.evaluate("__chat.calls.filter(c=>c[0]===%s).length" % json.dumps(body))
+            check(n == 1 and calls == (0 if stored else 1), f'[visitor {"stored" if stored else "missing"}] after reload: reconciled before any resend (rows={n}, sends after reload={calls})')
+            await pg.evaluate("sessionStorage.removeItem('test-chat-rows'); 0")
+            await ctx.close()
+        ctx, pg = await vpage(b, V['GUEST']); await vteam(pg)
+        await pg.evaluate("__chat.next='lost'"); await vsend(pg, 'Guest unconfirmed')
+        await pg.evaluate("YC.user=%s; YallaApp.go('home',{}); 0" % V['CONFIRMED']); await vteam(pg)
+        check('Not confirmed' not in await vlog(pg) and await pg.locator('[data-act=tcCheck]').count() == 0 and await pg.input_value('#tc8-q') == '', 'live account change: the other account sees no guest draft or pending message')   # (the stand-in shares one row list for every account)
+        await pg.evaluate("YC.user=%s; YallaApp.go('home',{}); 0" % V['GUEST']); await vteam(pg)
+        check(await pg.locator('[data-act=tcCheck]').count() == 1, 'back to the guest: its unconfirmed message is still there')
+        await ctx.close()
         # account change: a guest draft is not shown to a different signed-in account in the same tab
         ctx, pg = await vpage(b, V['GUEST']); await vteam(pg)
         await pg.fill('#tc8-q', 'Guest only draft'); await pg.dispatch_event('#tc8-q', 'input')
@@ -223,7 +276,7 @@ async def main():
         await actx.close(); await ctx.close(); await b.close()
     if FAILS:
         print('H8B CHECK FAILED:'); [print(' -', f) for f in FAILS]; sys.exit(1)
-    print('H8B checks OK (team chat: drafts per account and thread survive Refresh, redraw, reload and switches; loading / failed / refused / stale states with Retry and no Send on an unloaded thread; sending / sent / not confirmed; check-before-resend never duplicates; visitor guest and signed-in; visitor -> staff -> visitor)')
+    print('H8B checks OK (team chat: drafts per account and thread survive Refresh, redraw, reload and switches; loading / failed / refused / stale states with Retry and no Send on an unloaded thread; sending / sent / not confirmed; an unconfirmed reply survives reload and is reconciled before any resend (single-writer fixtures); visitor guest and signed-in; visitor -> staff -> visitor)')
 
 async def run():
     try: await main()

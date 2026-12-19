@@ -55,24 +55,35 @@ let pts = { q: '', acct: null, hist: [], state: 'idle', msg: '' };
 // and thread in this tab's sessionStorage, so Refresh, re-renders and a page reload never drop them.
 let STAFF = null;
 const settleP = p => Promise.resolve(p).then(r => r || { data: null, error: { message: 'no answer' } }, e => ({ data: null, error: { message: String((e && e.message) || e || 'network') } }));
-const DRAFT = 'yalla-staff-draft:', OPEN = 'yalla-staff-open:';
+const DRAFT = 'yalla-staff-draft:', OPEN = 'yalla-staff-open:', PEND = 'yalla-staff-pend:';
 const dKey = th => DRAFT + (STAFF || '?') + ':' + th;
 const getDraft = th => { try { return sessionStorage.getItem(dKey(th)) || ''; } catch (_) { return ''; } };
 const putDraft = (th, v) => { try { if (v) sessionStorage.setItem(dKey(th), v); else sessionStorage.removeItem(dKey(th)); } catch (_) {} };
 const putOpen = th => { try { if (th) sessionStorage.setItem(OPEN + STAFF, th); else sessionStorage.removeItem(OPEN + STAFF); } catch (_) {} };
-const dropDrafts = () => { try { Object.keys(sessionStorage).filter(k => k.startsWith(DRAFT) || k.startsWith(OPEN)).forEach(k => sessionStorage.removeItem(k)); } catch (_) {} };
-const newChat = open => ({ open: open || null, rows: [], draft: open ? getDraft(open) : '', busy: false, msg: '', read: open ? 'loading' : null, readAt: 0, pend: null });
+const dropDrafts = () => { try { Object.keys(sessionStorage).filter(k => k.startsWith(DRAFT) || k.startsWith(OPEN) || k.startsWith(PEND)).forEach(k => sessionStorage.removeItem(k)); } catch (_) {} };
+// Retest 2: a reply whose fate is unknown is kept with its thread (per staff account) so a reload or a return to the
+// thread still shows "Not confirmed" and only offers Check. It records the newest message id seen before sending, so
+// the check looks only at replies stored after that point. A reply sent while the tab reloaded counts as unconfirmed.
+const pKey = th => PEND + (STAFF || '?') + ':' + th;
+const getPend = th => { try { const v = JSON.parse(sessionStorage.getItem(pKey(th)) || 'null'); return v && typeof v.body === 'string' ? { ...v, state: 'unconfirmed' } : null; } catch (_) { return null; } };
+const putPend = (th, v) => { try { if (v) sessionStorage.setItem(pKey(th), JSON.stringify({ body: v.body, before: v.before, lastId: v.lastId, at: v.at })); else sessionStorage.removeItem(pKey(th)); } catch (_) {} };
+let chatGen = 0;   // every newChat() is a new generation: answers started for an older one never change the screen
+const newChat = open => ({ gen: ++chatGen, rseq: 0, open: open || null, rows: [], draft: open ? getDraft(open) : '', busy: false, msg: '', read: open ? 'loading' : null, readAt: 0, pend: open ? getPend(open) : null });
 let chat = newChat(null);
 // An answer that never came (network, timeout) may still have been stored: that is "not confirmed", never "not sent".
 const uncertain = code => /^error:.*(fetch|network|timeout|abort|load failed|no answer)/i.test(code);
 async function readThread() {
-  const want = chat.open; if (!want) return;
+  const c = chat, want = c.open; if (!want) return false;
+  const seq = ++c.rseq;
   const tt = await settleP(sb.rpc('team_thread', { p_user: want }));
-  if (chat.open !== want) return;   // switched threads meanwhile: this answer belongs to another conversation
-  if (!tt.error && Array.isArray(tt.data)) { chat.rows = tt.data; chat.read = 'ok'; chat.readAt = Date.now(); }
-  else chat.read = isDenied(tt.error) ? 'denied' : 'fail';   // keep the rows already shown (if any)
+  if (chat !== c || c.rseq !== seq) return false;   // another conversation, a newer generation or a newer read owns the screen
+  if (!tt.error && Array.isArray(tt.data)) { c.rows = tt.data; c.read = 'ok'; c.readAt = Date.now(); return true; }
+  c.read = isDenied(tt.error) ? 'denied' : 'fail'; return false;   // keep the rows already shown (if any)
 }
 const sameTeam = (rows, body) => rows.filter(m => m.sender === 'team' && String(m.body).trim() === body).length;
+const maxId = rows => rows.reduce((m, r) => Math.max(m, Number(r.id) || 0), 0);
+// Was this pending reply stored? Only team replies newer than the last message seen before sending count.
+const arrived = (rows, p) => (p.lastId ? rows.some(m => m.sender === 'team' && (Number(m.id) || 0) > p.lastId && String(m.body).trim() === p.body) : sameTeam(rows, p.body) > p.before);
 let alertMsg = ''; // Phase 11 alerts form status
 
 function captcha() {
@@ -236,7 +247,7 @@ const VIEWS = {
       <p class="xs muted">Reply in the visitor’s language when you can. Never ask for card numbers or passwords. For emergencies tell them to call 122 (police) or 123 (ambulance) first.</p>
       ${chatState()}
       <div class="thread">${chat.readAt ? (chat.rows.map(m => `<div class="tmsg ${m.sender}"><div dir="auto" style="white-space:pre-wrap">${esc(m.body)}</div><div class="xs muted">${m.sender === 'team' ? 'Team' + (m.team_member ? ' · ' + esc(m.team_member) : '') : 'Visitor'} · ${when(m.created_at)} · ${esc(TOPIC_NAME[m.topic] || m.topic)}</div></div>`).join('') || '<div class="empty">No messages in this conversation yet.</div>') : ''}
-      ${chat.pend ? `<div class="tmsg team" aria-live="polite"><div dir="auto" style="white-space:pre-wrap">${esc(chat.pend.body)}</div><div class="xs muted">${chat.pend.state === 'sending' ? 'Sending…' : '<b>Not confirmed</b>: it may or may not have reached the visitor.'}</div></div>` : ''}</div>
+      ${chat.pend ? `<div class="tmsg team pend" aria-live="polite"><div dir="auto" style="white-space:pre-wrap">${esc(chat.pend.body)}</div><div class="xs muted">${chat.pend.state === 'sending' ? 'Sending…' : '<b>Not confirmed</b>: it may or may not have reached the visitor.'}</div></div>` : ''}</div>
       <label class="f">Your reply<textarea id="msg-reply" rows="4" maxlength="1000" dir="auto">${esc(chat.draft)}</textarea></label>
       <p>${chat.pend && chat.pend.state === 'unconfirmed' ? `<button class="btn" id="msg-check">Check, and send only if it is missing</button>` : `<button class="btn" id="msg-send" ${chat.busy || !chat.readAt ? 'disabled' : ''}>Send reply</button>`} <span id="msg-st" role="status">${esc(chat.msg || (!chat.readAt ? 'Send is available once this conversation has loaded.' : ''))}</span></p>`;
     }
@@ -497,24 +508,30 @@ function wire() {
     if (e.target.id === 'msg-back') { chat = newChat(null); putOpen(null); paused = false; await load(); render(); return; }
     if (e.target.id === 'msg-retry') { e.target.disabled = true; chat.read = 'loading'; render(); await readThread(); render(); return; }
     if (e.target.id === 'msg-send' || e.target.id === 'msg-check') {
-      const th = chat.open, ta = document.getElementById('msg-reply');
+      const c = chat, th = c.open, ta = document.getElementById('msg-reply');
+      if (!th || c.busy) return;
       if (e.target.id === 'msg-check') {   // an earlier reply was not confirmed: look before sending it again
-        const p = chat.pend; e.target.disabled = true; chat.msg = 'Checking the conversation…'; render();
-        await readThread();
-        if (chat.open !== th) return;
-        if (chat.read !== 'ok') { chat.msg = 'Still could not check the conversation. Nothing was sent again. Try again.'; render(); return; }
-        if (sameTeam(chat.rows, p.body) > p.before) { chat.pend = null; chat.draft = ''; putDraft(th, ''); chat.msg = 'It had arrived. Sent; the visitor sees it in the app.'; render(); return; }
-        chat.pend = null; if (ta) ta.value = p.body;
-      }
-      const body = (ta ? ta.value : chat.draft).trim(); if (!body || chat.busy || !chat.readAt) return;
-      chat.draft = body; putDraft(th, body); chat.busy = true; chat.pend = { body, before: sameTeam(chat.rows, body), state: 'sending' }; chat.msg = 'Sending…'; render();
+        const p = c.pend; if (!p) return;
+        e.target.disabled = true; c.busy = true; c.msg = 'Checking the conversation…'; render();
+        const ok = await readThread(); c.busy = false;
+        if (chat !== c) return;
+        if (!ok) { c.msg = 'Still could not check the conversation. Nothing was sent again. Try again.'; render(); return; }
+        if (arrived(c.rows, p)) { c.pend = null; putPend(th, null); c.draft = ''; putDraft(th, ''); c.msg = 'It had arrived. Sent; the visitor sees it in the app.'; render(); return; }
+        c.pend = null; putPend(th, null); if (ta) ta.value = p.body;   // confirmed missing: send it once, below
+      } else if (c.pend) return;   // never a direct send while an earlier reply is unconfirmed
+      const body = (ta ? ta.value : c.draft).trim(); if (!body || !c.readAt) return;
+      const p = { body, before: sameTeam(c.rows, body), lastId: maxId(c.rows), at: Date.now(), state: 'sending' };
+      c.draft = body; putDraft(th, body); c.busy = true; c.pend = p; putPend(th, p); c.msg = 'Sending…'; render();
       const code = await rpcCode('team_reply', { p_user: th, p_body: body });
-      if (chat.open !== th) return;
-      chat.busy = false;
-      if (code.startsWith('ok:')) { chat.pend = null; chat.draft = ''; putDraft(th, ''); chat.msg = 'Sent. The visitor sees it in the app.'; await readThread(); }
-      else if (uncertain(code)) { chat.pend.state = 'unconfirmed'; chat.msg = 'No answer from the server. Check before sending again, so the visitor does not get it twice.'; }
-      else { chat.pend = null; chat.msg = 'Not sent: ' + code + '. Your text is still in the box.'; }
-      render(); const r = document.getElementById('msg-reply'); if (r) r.focus(); return; }
+      // The outcome is stored with its thread even if the screen moved on, so a later visit shows the truth.
+      const ok = code.startsWith('ok:'), unsure = !ok && uncertain(code);
+      if (ok || !unsure) { putPend(th, null); if (ok) putDraft(th, ''); }
+      if (chat !== c) return;
+      c.busy = false;
+      if (ok) { c.pend = null; c.draft = ''; c.msg = 'Sent. The visitor sees it in the app.'; await readThread(); }
+      else if (unsure) { p.state = 'unconfirmed'; c.msg = 'No answer from the server. Check before sending again, so the visitor does not get it twice.'; }
+      else { c.pend = null; c.msg = 'Not sent: ' + code + '. Your text is still in the box.'; }
+      if (chat === c) { render(); const r = document.getElementById('msg-reply'); if (r) r.focus(); } return; }
     if (e.target.id === 'rf') { await load(); render(); toast('Updated'); return; }
     if (e.target.id === 'pn-no') { panel = null; render(); return; }
     if (e.target.id === 'rn-ok' || e.target.id === 'ap-ok') { await submitPanel(); return; }

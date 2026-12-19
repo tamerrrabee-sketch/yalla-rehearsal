@@ -6,19 +6,30 @@ import { V, esc, ic, render, t, topbar, view } from '../legacy/app.js';
 
 const TOPICS = ['general', 'trip', 'booking', 'medical', 'safety'];
 const MAX = 1000;
-let state = { st: 'idle', rows: [], at: 0 }, timer = null;
+let state = { st: 'idle', rows: [], at: 0, acct: null }, timer = null, readSeq = 0;
 // Retest H8B: the draft is kept per account (guest or signed in) in this tab's sessionStorage, so a refresh or a
 // re-render never drops it; a send with no answer is "not confirmed" and is checked against the thread before any
 // second send, so the team never gets it twice.
-const dKey = () => 'yalla-tc-draft:' + ((window.YC && window.YC.user && window.YC.user.id) || 'guest');
+// Retest 2: a message whose fate is unknown is kept per account too (yalla-tc-pend:), so after a reload the screen
+// still shows "Not confirmed" and offers only Check. Every read and send remembers the account it started for; an
+// answer that comes back after the account changed (or after a newer read) never changes the screen.
+const acct = () => (window.YC && window.YC.user && window.YC.user.id) || 'guest';
+const dKey = a => 'yalla-tc-draft:' + (a || acct()), pKey = a => 'yalla-tc-pend:' + (a || acct());
 const getDraft = () => { try { return sessionStorage.getItem(dKey()) || ''; } catch (_) { return ''; } };
-const putDraft = v => { try { if (v) sessionStorage.setItem(dKey(), v); else sessionStorage.removeItem(dKey()); } catch (_) {} };
+const putDraft = (v, a) => { try { if (v) sessionStorage.setItem(dKey(a), v); else sessionStorage.removeItem(dKey(a)); } catch (_) {} };
+const getPend = () => { try { const v = JSON.parse(sessionStorage.getItem(pKey()) || 'null'); return v && typeof v.body === 'string' ? { ...v, state: 'unconfirmed' } : null; } catch (_) { return null; } };
+const putPend = (v, a) => { try { if (v) sessionStorage.setItem(pKey(a), JSON.stringify({ body: v.body, before: v.before, lastId: v.lastId, at: v.at })); else sessionStorage.removeItem(pKey(a)); } catch (_) {} };
 const mine = (rows, body) => (rows || []).filter(m => m.sender === 'visitor' && String(m.body).trim() === body).length;
+const maxId = rows => (rows || []).reduce((m, r) => Math.max(m, Number(r.id) || 0), 0);
+const arrived = (rows, p) => (p.lastId ? (rows || []).some(m => m.sender === 'visitor' && (Number(m.id) || 0) > p.lastId && String(m.body).trim() === p.body) : mine(rows, p.body) > p.before);
 
 async function load(quiet) {
+  const a = acct(), seq = ++readSeq;
+  if (state.acct !== a) state = { st: 'idle', rows: [], at: 0, acct: a };   // another account: nothing of the last one is shown
   if (!quiet) { state = { ...state, st: 'loading' }; render(); }
   let r; try { r = await window.YC.chatList(); } catch (_) { r = null; }
-  state = r && r.ok ? { st: 'ok', rows: r.rows, at: Date.now() } : { ...state, st: 'fail' };
+  if (seq !== readSeq || acct() !== a) return false;   // a newer read, or another account, owns the screen
+  state = r && r.ok ? { st: 'ok', rows: r.rows, at: Date.now(), acct: a } : { ...state, st: 'fail' };
   if (view.name === 'team') render();
   return !!(r && r.ok);
 }
@@ -28,7 +39,8 @@ export function install_team_1() {
   V.team = () => {
     const C = window.YC, on = !!(C && C.enabled && typeof C.chatSend === 'function'), p = view.p;
     p.topic = p.topic || [p.kind, p.id].find(x => TOPICS.includes(x)) || 'general';
-    if (p.draft === undefined) p.draft = getDraft();
+    if (p.acct !== acct()) { p.acct = acct(); p.draft = getDraft(); p.pend = getPend(); p.msg = ''; p.seen = 0; }
+    if (state.acct !== acct()) state = { st: 'idle', rows: [], at: 0, acct: acct() };
     if (on && state.st === 'idle') { p.seen = 1; setTimeout(() => load(), 0); }
     else if (on && !p.seen) { p.seen = 1; setTimeout(() => load(true), 0); }   // each visit re-reads the thread (H8B)
     if (on && !timer) timer = setInterval(() => { if (view.name === 'team' && !document.hidden) load(true); else { clearInterval(timer); timer = null; } }, 30000);
@@ -52,26 +64,31 @@ export function install_team_1() {
   };
   document.addEventListener('submit', async e => {
     if (!e.target || e.target.id !== 'tc8-form') return; e.preventDefault();
-    send();
+    send(!!(view.p.pend && view.p.pend.state === 'unconfirmed'));   // while unconfirmed, the button checks first
   });
   async function send(check) {
-    const p = view.p, ta = document.getElementById('tc8-q');
+    const p = view.p, a = acct(), ta = document.getElementById('tc8-q');
     if (p.busy) return;
-    if (p.pend && p.pend.state === 'unconfirmed') {   // look before sending again
+    if (p.pend && p.pend.state === 'unconfirmed') {
+      if (!check) return;   // never a direct second send while the first is unconfirmed: Check reads the thread first
       const pend = p.pend; p.busy = true; p.msg = t('tc9Checking'); render();
       const ok = await load(true); p.busy = false;
+      if (acct() !== a || view.p !== p) return;
       if (!ok) { p.msg = t('tc9CheckFail'); render(); return; }
-      if (mine(state.rows, pend.body) > pend.before) { p.pend = null; p.draft = ''; putDraft(''); p.msg = t('tc8Sent'); render(); return; }
-      p.pend = null; if (ta) ta.value = pend.body;
-      if (!check) { /* fall through and send once */ }
+      if (arrived(state.rows, pend)) { p.pend = null; putPend(null, a); p.draft = ''; putDraft('', a); p.msg = t('tc8Sent'); render(); return; }
+      p.pend = null; putPend(null, a); if (ta) ta.value = pend.body;   // confirmed missing: send it once, below
     }
     const body = (ta ? ta.value : p.draft || '').trim();
     if (!body) return;
-    p.draft = body; putDraft(body); p.busy = true; p.pend = { body, before: mine(state.rows, body), state: 'sending' }; p.msg = t('tc8Sending'); render();
+    const pend = { body, before: mine(state.rows, body), lastId: maxId(state.rows), at: Date.now(), state: 'sending' };
+    p.draft = body; putDraft(body, a); p.busy = true; p.pend = pend; putPend(pend, a); p.msg = t('tc8Sending'); render();
     let r; try { r = await window.YC.chatSend(body, p.topic); } catch (_) { r = { ok: false, code: 'uncertain' }; }
+    const unsure = !r || r.code === 'uncertain';
+    if (r && r.ok) { putPend(null, a); putDraft('', a); } else if (!unsure) putPend(null, a);   // stored with the account it was sent for
+    if (acct() !== a || view.p !== p) return;   // the screen moved on: the next visit reads the stored outcome
     p.busy = false;
-    if (r && r.ok) { p.pend = null; p.draft = ''; putDraft(''); p.msg = t('tc8Sent'); await load(true); }
-    else if (!r || r.code === 'uncertain') { p.pend.state = 'unconfirmed'; p.msg = t('tc9UnconfD'); render(); }
+    if (r && r.ok) { p.pend = null; p.draft = ''; p.msg = t('tc8Sent'); await load(true); }
+    else if (unsure) { pend.state = 'unconfirmed'; p.msg = t('tc9UnconfD'); render(); }
     else { p.pend = null; p.msg = t(!navigator.onLine ? 'tc8Offline' : r.code === 'rate_limited' ? 'tc8Rate' : r.code === 'no_links' ? 'tc8Links' : 'tc8NotSent'); render(); }
     const i = document.getElementById('tc8-q'); if (i) i.focus();
   }
