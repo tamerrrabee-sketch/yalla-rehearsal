@@ -2,21 +2,79 @@
    It is not an AI model and not a person; the screen says so. Nothing typed here leaves the phone. */
 import { L, LIVE, PLACES, RATES, S, V, cityOf, egp, esc, ic, isOpen, ratesInfo, src8, fmtWhen8, t, topbar, view } from '../legacy/app.js';
 
-// Topic words in the six app languages (lower case). The first match wins, so the emergency topic comes first.
+// Topic words per app language (retest H8A). A word matches a whole word only ("rain" never matches "train");
+// a trailing * marks a stem that may continue ("hospital*" → "hospitals"). Words with a space are phrases.
+// Chinese has no spaces, so Chinese words match anywhere in the text. Topics are checked in order: emergencies first,
+// and trains/metro before prices and bookings so a train question is never answered with weather, fares or a booking.
 const TOPICS = [
-  ['sos', ['emergency', 'police', 'ambulance', 'sos', 'danger', 'urgent', 'help me', 'stolen', 'attacked', 'شرطة', 'اسعاف', 'إسعاف', 'طوارئ', 'نجدة', 'خطر', 'urgence', 'polizei', 'notfall', 'krankenwagen', 'полиция', 'скорая', 'экстрен', '报警', '警察', '救护', '紧急']],
-  ['care', ['hospital', 'doctor', 'pharmacy', 'clinic', 'medicine', 'sick', 'مستشفى', 'دكتور', 'صيدلية', 'دواء', 'hôpital', 'médecin', 'pharmacie', 'krankenhaus', 'arzt', 'apotheke', 'больниц', 'врач', 'аптек', '医院', '医生', '药']],
-  ['visa', ['visa', 'passport', 'تأشيرة', 'فيزا', 'جواز', 'pass', 'виза', 'паспорт', '签证', '护照']],
-  ['price', ['taxi', 'uber', 'careem', 'fare', 'how much', 'price', 'bargain', 'haggle', 'tip', 'تاكسي', 'أوبر', 'سعر', 'بكام', 'فصال', 'بقشيش', 'prix', 'pourboire', 'preis', 'trinkgeld', 'такси', 'цена', 'чаевые', '出租', '价格', '小费']],
-  ['rates', ['exchange', 'currency', 'dollar', 'euro', 'rate', 'money', 'egp', 'pound', 'صرف', 'دولار', 'يورو', 'عملة', 'فلوس', 'جنيه', 'change', 'devise', 'wechsel', 'währung', 'курс', 'валют', 'доллар', '汇率', '美元', '换钱']],
-  ['weather', ['weather', 'hot', 'cold', 'temperature', 'rain', 'طقس', 'حر', 'برد', 'جو', 'météo', 'wetter', 'погода', '天气']],
-  ['guide', ['guide', 'tour', 'driver', 'book', 'مرشد', 'جايد', 'سواق', 'حجز', 'réserv', 'führer', 'buchen', 'гид', 'водител', 'брон', '导游', '司机', '预订']],
-  ['phrases', ['say', 'arabic', 'phrase', 'translate', 'word', 'أقول', 'عبارة', 'ترجم', 'dire', 'phrase', 'sagen', 'сказать', 'фраз', '怎么说', '阿拉伯语']],
-  ['plan', ['plan', 'itinerary', 'day trip', 'what to do', 'خطة', 'برنامج', 'أعمل إيه', 'itinéraire', 'reiseplan', 'маршрут', 'план', '行程', '计划']],
-  ['metro', ['metro', 'subway', 'train', 'مترو', 'قطر', 'métro', 'u-bahn', 'метро', '地铁']],
+  ['sos', { en: ['emergency', 'police', 'ambulance', 'sos', 'danger*', 'urgent', 'help me', 'stolen', 'attacked', 'robbed', 'fire'], ar: ['شرطه', 'اسعاف', 'طوارئ', 'نجده', 'خطر', 'حرامي', 'اتسرق*', 'سرق*'], fr: ['urgence*', 'police', 'ambulance', 'au secours', 'vol', 'volé*', 'danger*'], de: ['polizei', 'notfall', 'notruf', 'krankenwagen', 'hilfe', 'gestohlen', 'überfall*'], ru: ['полици*', 'скор*', 'экстрен*', 'помогите', 'украли', 'опасн*'], zh: ['报警', '警察', '救护', '紧急', '救命', '被偷', '危险'] }],
+  ['care', { en: ['hospital*', 'doctor*', 'pharmac*', 'clinic*', 'medicine*', 'sick', 'ill'], ar: ['مستشفي', 'دكتور', 'طبيب', 'صيدليه', 'دواء', 'عيان*'], fr: ['hôpital', 'hopital', 'médecin*', 'medecin*', 'pharmacie*', 'malade', 'clinique*'], de: ['krankenhaus*', 'arzt', 'ärztin', 'apotheke*', 'krank', 'klinik*'], ru: ['больниц*', 'врач*', 'аптек*', 'болен', 'больна', 'клиник*'], zh: ['医院', '医生', '药', '生病', '诊所'] }],
+  ['visa', { en: ['visa*', 'passport*'], ar: ['تاشيره', 'فيزا', 'جواز'], fr: ['visa*', 'passeport*'], de: ['visum', 'visa', 'reisepass*', 'pass'], ru: ['виз*', 'паспорт*'], zh: ['签证', '护照'] }],
+  ['rail', { en: ['train*', 'railway*', 'rail', 'sleeper', 'ramses station'], ar: ['قطار*', 'قطر', 'سكه حديد', 'محطه رمسيس'], fr: ['train*', 'gare*', 'chemin de fer'], de: ['zug', 'züge', 'zuges', 'zugticket*', 'zugfahrt*', 'zugkarte*', 'zugverbindung*', 'bahn', 'bahnfahrt*', 'bahnticket*', 'bahnhof*', 'nachtzug*', 'schlafwagen*'], ru: ['поезд*', 'жд', 'вокзал*', 'электрич*'], zh: ['火车', '高铁', '铁路', '动车', '卧铺'] }],
+  ['metro', { en: ['metro', 'subway', 'underground'], ar: ['مترو'], fr: ['métro', 'metro'], de: ['u bahn', 'metro'], ru: ['метро'], zh: ['地铁'] }],
+  ['price', { en: ['taxi*', 'uber', 'careem', 'fare*', 'how much', 'price*', 'bargain*', 'haggl*', 'tip', 'tips', 'tipping'], ar: ['تاكسي', 'اوبر', 'كريم', 'سعر', 'اسعار', 'بكام', 'فصال', 'بقشيش'], fr: ['taxi*', 'prix', 'pourboire*', 'combien', 'marchand*'], de: ['taxi*', 'preis*', 'trinkgeld*', 'wie viel', 'kostet'], ru: ['такси', 'цен*', 'чаев*', 'сколько стоит', 'торг*'], zh: ['出租', '价格', '小费', '多少钱', '砍价'] }],
+  ['rates', { en: ['exchange*', 'currency', 'dollar*', 'euro*', 'rate*', 'money', 'egp', 'pound*'], ar: ['صرف', 'دولار', 'يورو', 'عمله', 'فلوس', 'جنيه'], fr: ['change', 'devise*', 'taux', 'argent', 'dollar*', 'euro*'], de: ['wechsel*', 'währung*', 'kurs', 'geld', 'dollar*', 'euro*'], ru: ['курс*', 'валют*', 'доллар*', 'евро', 'деньг*', 'обмен*'], zh: ['汇率', '美元', '换钱', '欧元', '埃镑'] }],
+  ['weather', { en: ['weather', 'hot', 'cold', 'temperature*', 'rain', 'rainy', 'raining', 'forecast'], ar: ['طقس', 'حر', 'برد', 'جو', 'حراره', 'مطر', 'امطار'], fr: ['météo', 'meteo', 'chaud', 'froid', 'pluie', 'température*'], de: ['wetter', 'heiß', 'heiss', 'kalt', 'regen', 'temperatur*'], ru: ['погод*', 'жарко', 'холодно', 'дожд*', 'температур*'], zh: ['天气', '下雨', '气温', '很热', '冷吗'] }],
+  ['guide', { en: ['guide*', 'tour*', 'driver*', 'book', 'booking*'], ar: ['مرشد', 'جايد', 'سواق', 'حجز', 'احجز'], fr: ['guide*', 'réserv*', 'reserv*', 'chauffeur*', 'visite guidée'], de: ['führer*', 'reiseführer*', 'buchen', 'buchung*', 'fahrer*', 'tour*'], ru: ['гид*', 'водител*', 'брон*', 'экскурси*'], zh: ['导游', '司机', '预订', '订票'] }],
+  ['phrases', { en: ['say', 'arabic', 'phrase*', 'translat*'], ar: ['اقول', 'عباره', 'ترجم*'], fr: ['dire', 'phrase*', 'arabe', 'tradui*'], de: ['sagen', 'arabisch', 'übersetz*', 'satz'], ru: ['сказать', 'фраз*', 'арабск*', 'перев*'], zh: ['怎么说', '阿拉伯语', '翻译'] }],
+  ['plan', { en: ['plan', 'plans', 'itinerar*', 'day trip', 'what to do', 'schedule'], ar: ['خطه', 'برنامج', 'اعمل ايه'], fr: ['itinéraire*', 'itineraire*', 'programme', 'que faire'], de: ['reiseplan*', 'plan', 'planen', 'was tun', 'tagesausflug*'], ru: ['маршрут*', 'план*', 'что делать'], zh: ['行程', '计划', '攻略'] }],
 ];
+// Greetings and thanks (all six languages, whatever the app language): a greeting alone gets a friendly start,
+// a greeting before a question is dropped and the question is answered.
+const GREET = ['hi', 'hello', 'hey', 'hiya', 'howdy', 'yo', 'greetings', 'good morning', 'good afternoon', 'good evening', 'good day',
+  'مرحبا', 'اهلا', 'اهلا وسهلا', 'اهلين', 'سلام', 'سلام عليكم', 'هاي', 'هلا', 'صباح خير', 'مساء خير', 'صباح نور',
+  'bonjour', 'bonsoir', 'salut', 'coucou', 'allo', 'hallo', 'guten tag', 'guten morgen', 'guten abend', 'servus', 'moin', 'grüß gott',
+  'привет', 'здравствуйте', 'здравствуй', 'добрый день', 'доброе утро', 'добрый вечер', 'хай', 'приветствую'];
+const GREET_ZH = ['大家好', '你们好', '您好', '你好', '哈喽', '早上好', '下午好', '晚上好', '嗨'];
+const THANKS = ['thanks', 'thank you', 'thank u', 'thx', 'cheers', 'شكرا', 'متشكر', 'merci', 'merci beaucoup', 'danke', 'danke schön', 'vielen dank', 'спасибо', 'благодарю'];
+const THANKS_ZH = ['谢谢', '多谢', '感谢'];
+const FILLER = ['there', 'yalla', 'ask', 'all', 'everyone', 'friend', 'again', 'so', 'much', 'very', 'please', 'يلا', 'يا', 'tout', 'le', 'monde', 'zusammen', 'всем', 'ялла'];
 const norm = s => String(s || '').toLowerCase().normalize('NFKC').replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي').replace(/(^|\s)ال(?=\S{3})/g, '$1');
-
+const HAN = /\p{Script=Han}/u;
+const tokens = s => norm(s).replace(/[^\p{L}\p{N}]+/gu, ' ').trim().split(' ').filter(Boolean);
+// Arabic attaches و ف ب ل (and then ال) to the next word: "بالقطار" is also read as "قطار".
+const variants = w => {
+  const v = [w]; let x = w;
+  for (let i = 0; i < 2 && /^[وفبلك]\S{3,}/.test(x); i++) { x = x.slice(1); v.push(x); }
+  if (/^ال\S{3,}/.test(x)) v.push(x.slice(2));
+  return v;
+};
+function hits(q, words) {
+  const raw = norm(q), toks = tokens(q), line = ' ' + toks.map(w => variants(w).join(' ')).join(' ') + ' ';
+  const seq = ' ' + toks.join(' ') + ' ';
+  return words.some(w0 => {
+    if (HAN.test(w0)) return raw.includes(w0);
+    const stem = w0.endsWith('*'), w = tokens(stem ? w0.slice(0, -1) : w0).join(' ');
+    if (!w) return false;
+    const hay = w.includes(' ') ? seq : line;
+    return stem ? hay.includes(' ' + w) : hay.includes(' ' + w + ' ');
+  });
+}
+// Which languages' topic words to use: English, the app language, and any language whose script the text is in.
+function langs(q) {
+  const l = new Set(['en', S.lang || 'en']);
+  if (/\p{Script=Arabic}/u.test(q)) l.add('ar');
+  if (/\p{Script=Cyrillic}/u.test(q)) l.add('ru');
+  if (HAN.test(q)) l.add('zh');
+  return [...l];
+}
+// Emergency words count in every language, whatever the app language: safety never depends on a setting.
+const ALL = ['en', 'ar', 'fr', 'de', 'ru', 'zh'];
+const topicOf = q => { const ls = langs(q); return (TOPICS.find(([k, by]) => (k === 'sos' ? ALL : ls).some(l => by[l] && hits(q, by[l]))) || [])[0]; };
+// Strip greetings/thanks/filler from the front. Returns { kind: 'greet'|'thanks'|null, rest }.
+function social(q) {
+  let toks = tokens(q), kind = null;
+  const phrases = [...GREET.map(p => ['greet', tokens(p)]), ...THANKS.map(p => ['thanks', tokens(p)])].sort((a, b) => b[1].length - a[1].length);
+  for (let guard = 0; guard < 12 && toks.length; guard++) {
+    const m = phrases.find(([, p]) => p.length && p.every((w, i) => toks[i] === w));
+    if (m) { kind = kind || m[0]; toks = toks.slice(m[1].length); continue; }
+    if (kind && FILLER.includes(toks[0])) { toks = toks.slice(1); continue; }
+    const zh = HAN.test(toks[0]) && [...GREET_ZH.map(p => ['greet', p]), ...THANKS_ZH.map(p => ['thanks', p])].find(([, p]) => toks[0].startsWith(p));
+    if (zh) { kind = kind || zh[0]; const r = toks[0].slice(zh[1].length).replace(/^[啊呀吧呢哈喽亚拉]+/u, ''); toks = r ? [r, ...toks.slice(1)] : toks.slice(1); continue; }
+    break;
+  }
+  return { kind, rest: toks.join(' ') };
+}
 function findPlaces(q) {
   const n = norm(q), words = n.split(/[^\p{L}\p{N}]+/u).filter(w => w.length > 3);
   const score = k => {
@@ -38,12 +96,21 @@ function placeAnswer(k) {
 }
 const goBtn = (v, label) => `<button class="pill" data-act="go" data-v="${v}">${label}</button>`;
 
+const who = () => `<div class="xs muted ask9who">${t('ask9Who')}</div>`;   // every reply says it is the app guide, not staff
+const staffLine = () => `<p class="xs muted">${t('ask9Staff')}</p><div class="ask8a">${goBtn('team', t('tc8T'))}</div>`;
+
 function answer(q) {
-  const n = norm(q);
-  const topic = (TOPICS.find(([, ws]) => ws.some(w => n.includes(norm(w)))) || [])[0];
+  const so = social(q);
+  if (so.kind && !so.rest) return who() + (so.kind === 'greet'
+    ? `<p>${t('ask9Hi')}</p><div class="ask8a">${goBtn('explore', t('ask9Places'))}${goBtn('transit', t('ask9Move'))}${goBtn('planner', t('h8Plan'))}${goBtn('rates', t('ask8Rates'))}</div>${staffLine()}`
+    : `<p>${t('ask9Thx')}</p>`);
+  return who() + answerTopic(so.kind ? so.rest : q);
+}
+function answerTopic(q) {
+  const topic = topicOf(q);
   if (topic === 'sos') return `<p>${t('ask8Sos')}</p><div class="ask8a"><a class="pill sos8" href="tel:122">${ic('phone', 'currentColor', 14)} 122</a><a class="pill sos8" href="tel:123">${ic('phone', 'currentColor', 14)} 123</a><a class="pill sos8" href="tel:126">${ic('phone', 'currentColor', 14)} 126</a>${goBtn('help', t('helpT'))}</div>`;
   const places = findPlaces(q);
-  if (places.length && topic !== 'rates' && topic !== 'visa') return `<p>${t(places.length > 1 ? 'ask8Places' : 'ask8Place')}</p>` + places.map(placeAnswer).join('');
+  if (places.length && topic !== 'rates' && topic !== 'visa' && topic !== 'rail') return `<p>${t(places.length > 1 ? 'ask8Places' : 'ask8Place')}</p>` + places.map(placeAnswer).join('');
   switch (topic) {
     case 'care': return `<p>${t('ask8Care')}</p><div class="ask8a">${goBtn('care', t('qa_care'))}${goBtn('nearby', t('ask8Near'))}${goBtn('team', t('tc8T'))}</div>`;
     case 'visa': return `<p>${t('ask8Visa')}</p><div class="ask8a">${goBtn('visa', t('qa_visa'))}</div>`;
@@ -57,6 +124,8 @@ function answer(q) {
     case 'phrases': return `<p>${t('ask8Phr')}</p><div class="ask8a">${goBtn('phrases', t('ask8PhrBtn'))}</div>`;
     case 'plan': return `<p>${t('ask8Plan')}</p><div class="ask8a">${goBtn('planner', t('h8Plan'))}${goBtn('plans', t('ask8Ready'))}</div>`;
     case 'metro': return `<p>${t('ask8Metro')}</p><div class="ask8a">${goBtn('metro', t('ask8MetroBtn'))}</div>`;
+    // No train booking and no train fares in this app: say so and point to the station / official railway, as the Airport and intercity screen does
+    case 'rail': return `<p>${t('ask9Train')}</p>${src8('guide', esc(t('gaT')))}<div class="ask8a">${goBtn('transit', t('gaT'))}${goBtn('metro', t('ask8MetroBtn'))}</div>`;
   }
   return `<p>${t('ask8None')}</p><div class="ask8a"><button class="pill" data-act="x8Find" data-q="${esc(q)}">${ic('search', 'currentColor', 14)} ${t('ask8Search')}</button>${goBtn('team', t('tc8T'))}</div>`;
 }
@@ -85,3 +154,4 @@ export function install_ask_1() {
   });
 }
 export const _askAnswer = answer; // for unit tests
+export const _askTopic = topicOf;
