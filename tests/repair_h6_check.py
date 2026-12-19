@@ -5,20 +5,22 @@ import asyncio, os, pathlib, sys
 from playwright.async_api import async_playwright
 BASE = os.environ.get('BASE', 'http://localhost:8765/')
 FAILS = []
+HELD = []
 def check(ok, msg):
     if not ok: FAILS.append(msg)
 STATE = ("sessionStorage.setItem('yalla-splash','1');if(!localStorage.getItem('yalla-demo-v1'))localStorage.setItem('yalla-demo-v1', JSON.stringify({lang:'en',langChosen:true,onboarded:true,"
          "itin:[[{id:'pyramids',time:'08:00'}]],profile:{name:'T',nationality:'DE',purpose:'ancient',who:'solo',budget:'mid',access:false,arrive:'',days:3,interests:['history']}}))")
-async def page(b, sw, block=()):
+async def page(b, sw, block=(), hold=(), pre=''):
     ctx = await b.new_context(viewport={'width': 390, 'height': 844}, service_workers='allow' if sw else 'block'); pg = await ctx.new_page()
     async def route(r):
         u = r.request.url
         if u.endswith('/config.js'): return await r.fulfill(body='window.YALLA_CONFIG={}', content_type='application/javascript')
         if any(x in u for x in block): return await r.abort()
+        if any(x in u for x in hold): HELD.append(r); return   # never answered
         if u.startswith(BASE.rstrip('/')): return await r.continue_()
         return await r.abort()
     await ctx.route('**/*', route)
-    await pg.add_init_script(STATE)
+    await pg.add_init_script(STATE + pre)
     await pg.goto(BASE, wait_until='load'); await pg.wait_for_timeout(800)
     return ctx, pg
 async def offline_save(pg, wait=7000):
@@ -73,6 +75,37 @@ async def main():
             check('did not open' not in await pg.evaluate("document.body.innerText") and await pg.evaluate("document.body.dataset.view") == 'trips', 'Try again opens the screen')
             check(await pg.locator('[data-act=xLazyReload]').count() == 0, 'error state gone after recovery')
         else: FAILS.append('missing control [data-act=xLazyRetry]')
+        await ctx.close()
+        # 5 (retest) readiness is asked of the serving worker: files that sit only in an unrelated cache do not count
+        ctx, pg = await page(b, True, block=('icons/og.jpg', 'icons/qr.png'))
+        if await controlled(pg):
+            await pg.evaluate("caches.open('someone-else').then(c=>Promise.all(['icons/og.jpg','icons/qr.png'].map(f=>c.put(new URL(f,location.href).href,new Response('x'))))).then(()=>1)")
+            t = await offline_save(pg)
+            check('Ready for offline' not in t and 'Tap again to finish' in t, f'files only in an unrelated cache do not make it Ready ({t!r})')
+        else: FAILS.append('worker never took control (unrelated cache)')
+        await ctx.close()
+        # 6 (retest) a download that never answers: the result comes after the deadline and the button works again
+        ctx, pg = await page(b, True, hold=('icons/og.jpg',), pre=';window.__yOffMs=1500')
+        if await controlled(pg):
+            t = await offline_save(pg, 6000)
+            check('Tap again to finish' in t and 'Ready for offline' not in t, f'hung download ends as partial after the deadline ({t!r})')
+            await pg.evaluate("window.__toasts=[]"); await pg.click('#t-off'); await pg.wait_for_timeout(5000)
+            check(len(await pg.evaluate("__toasts")) > 0, 'the button works again after a hung download')
+        else: FAILS.append('worker never took control (hung download)')
+        await ctx.close()
+        # 7 (retest) a screen file that never answers: Try again / Reload after the deadline, and Try again recovers
+        dist = pathlib.Path(os.environ.get('DIST', pathlib.Path(__file__).resolve().parent.parent / 'web' / 'dist'))
+        chunk = next((f.name for f in dist.glob('qibla-*.js')), 'qibla-')
+        ctx, pg = await page(b, False, hold=(chunk,), pre=';window.__yLazyMs=1500')
+        await pg.evaluate("YallaApp.go('qibla')"); await pg.wait_for_timeout(2500)
+        check(await pg.locator('[data-act=xLazyRetry]').count() == 1 and not await pg.evaluate("!!document.querySelector('main[aria-busy=true]')"), 'hung screen file: retry offered after the deadline')
+        for r in HELD:
+            try: await r.continue_()
+            except Exception: pass
+        HELD.clear()
+        await pg.wait_for_timeout(800)
+        if await pg.locator('[data-act=xLazyRetry]').count(): await pg.click('[data-act=xLazyRetry]'); await pg.wait_for_timeout(1200)
+        check(await pg.evaluate("document.body.dataset.view") == 'qibla' and not await pg.locator('[data-act=xLazyRetry]').count(), 'the screen opens once its file arrives')
         await ctx.close(); await b.close()
     if FAILS:
         print('H6 CHECK FAILED:'); [print(' -', f) for f in FAILS]; sys.exit(1)

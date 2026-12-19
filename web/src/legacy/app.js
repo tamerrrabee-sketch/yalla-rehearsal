@@ -1216,11 +1216,23 @@ async function offlineSave(){if(offBusy)return;
  offBusy=true;try{
  const files=[...Object.keys(PHOTOS).flatMap(k=>['photos/'+k+'.webp','photos/'+k+'-t.webp']),...['fr','de','ru','zh'].map(l=>'lang/'+l+'.json'),'icons/og.jpg','icons/qr.png','admin.html'];
  toast(t('nbLoading'));
- await Promise.all(files.map(f=>fetch(f).catch(()=>null)));
- const held=async()=>(await Promise.all(files.map(f=>caches.match(new URL(f,location.href).href).then(Boolean,()=>false)))).filter(Boolean).length;
- let n=await held();for(let i=0;i<10&&n<files.length;i++){await new Promise(r=>setTimeout(r,400));const m=await held();if(m===n&&i>2)break;n=m}   // the worker stores in the background
- toast(n===files.length?t('offDone',{n}):n?t('off9Part',{n,m:files.length}):t('off9Fail'))}finally{offBusy=false}}
+ // retest: every download has a deadline (a request that never answers cannot keep the button busy)
+ const get=f=>{const c=typeof AbortController!=='undefined'?new AbortController():null,to=setTimeout(()=>c&&c.abort(),window.__yOffMs||OFF_DEADLINE);return fetch(f,c?{signal:c.signal}:{}).catch(()=>null).finally(()=>clearTimeout(to))};
+ await Promise.all(files.map(get));
+ // retest: "held" is asked of the worker that serves the files (its own lookup), not of any cache on this origin
+ const held=async()=>{const r=await swHas(files);return r?r.filter(Boolean).length:-1};
+ let n=await held();for(let i=0;i<10&&n>=0&&n<files.length;i++){await new Promise(r=>setTimeout(r,400));const m=await held();if(m===n&&i>2)break;n=m}   // the worker stores in the background
+ toast(n<0?t('off9NotYet'):n===files.length?t('offDone',{n}):n?t('off9Part',{n,m:files.length}):t('off9Fail'))}finally{offBusy=false}}
+var OFF_DEADLINE=20000,LAZY_DEADLINE=12000;
+// ask the controlling worker which of these it can serve; null when it does not answer (an older worker)
+function swHas(urls){const sw=navigator.serviceWorker&&navigator.serviceWorker.controller;if(!sw||typeof MessageChannel==='undefined')return Promise.resolve(null);
+ return new Promise(res=>{const ch=new MessageChannel(),to=setTimeout(()=>res(null),3000);ch.port1.onmessage=e=>{clearTimeout(to);res(e.data&&Array.isArray(e.data.held)?e.data.held:null)};
+  try{sw.postMessage({type:'yalla-has',urls:urls.map(u=>new URL(u,location.href).href)},[ch.port2])}catch(_){clearTimeout(to);res(null)}})}
 function lazyErr(name){return topbar(t('lz9T'))+`<main class="stack"><div class="card stack" role="alert" style="gap:10px"><p>${t('lz9D')}</p><div class="row wrap" style="gap:8px"><button class="btn" data-act="xLazyRetry" data-v="${esc(name)}">${t('lz9Retry')}</button><button class="btn sec" data-act="xLazyReload">${t('lz9Reload')}</button></div></div></main>`}
-function __lazyView(name,load){let p=null,err=null;const start=()=>p||(p=load().then(()=>{err=null;if(view.name===name&&V[name]!==stub)render()},e=>{p=null;if(view.name===name){err=e;render()}throw e}));
+function __lazyView(name,load){let p=null,err=null;
+ // retest: a screen file that never answers counts as failed after LAZY_DEADLINE (Try again / Reload); if it arrives
+ // later the screen simply opens
+ const timed=()=>new Promise((ok,no)=>{const to=setTimeout(()=>no(new Error('screen file timed out')),window.__yLazyMs||LAZY_DEADLINE);load().then(v=>{clearTimeout(to);ok(v)},e=>{clearTimeout(to);no(e)});});
+ const start=()=>p||(p=timed().then(()=>{err=null;if(view.name===name&&V[name]!==stub)render()},e=>{p=null;if(view.name===name){err=e;render()}throw e}));
  const stub=()=>{if(err)return lazyErr(name);start().catch(()=>{});return '<main class="stack" aria-busy="true">'+topbar(t('loading'))+'</main>'};__lazyAll.push(start);(__lazyReg=__lazyReg||{})[name]=()=>{err=null;render()};return stub}
 {let on=false;const all=()=>{if(on)return;on=true;(window.requestIdleCallback||setTimeout)(()=>__lazyAll.forEach(f=>f().catch(()=>{})))};['pointerdown','keydown'].forEach(e=>addEventListener(e,all,{once:true,passive:true,capture:true}))}

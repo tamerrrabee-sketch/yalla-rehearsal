@@ -68,5 +68,20 @@ online = true;
 deployed = new Set(FILES('v86').map(f => new URL(f, SCOPE).href));
 const w86 = worker('v86'); await w86.install(); await w86.activate();
 check(store.has(P + 'v86') && store.has(P + 'v84') && !store.has(P + 'v85'), `after the next update only the previous version is kept (${[...store.keys()].join(', ')})`);
+// 6 (retest) legacy first upgrade without activation metadata: a v83-style cache ('yalla-v83', unscoped) and an
+// a8b1dfb-style prefixed cache with no order are kept on the first activation and serve their old pages' chunks
+for (const legacy of ['yalla-v83', P + 'v84-a8b1dfb']) {
+  store.clear(); store.set('unrelated-cache', new FakeCache());
+  const lc = new FakeCache(); await lc.put(new URL('arrival-OLDLEGA1.js', SCOPE).href, new Response('ok legacy')); store.set(legacy, lc);
+  deployed = new Set(FILES('v90').map(f => new URL(f, SCOPE).href));
+  const w = worker('v90'); await w.install(); await w.activate();
+  check(store.has(legacy) && store.has('unrelated-cache'), `first upgrade from ${legacy} keeps it and unrelated caches (${[...store.keys()].join(', ')})`);
+  online = false;
+  check((await text(await w.get('arrival-OLDLEGA1.js'))).startsWith('ok'), `old page of ${legacy} loads its chunk offline after the first upgrade`);
+  online = true;
+  deployed = new Set(FILES('v91').map(f => new URL(f, SCOPE).href));
+  const w2 = worker('v91'); await w2.install(); await w2.activate();
+  check(!store.has(legacy) && store.has(P + 'v90') && store.has('unrelated-cache'), `the next upgrade trims ${legacy} and keeps unrelated caches (${[...store.keys()].join(', ')})`);
+}
 if (fails.length) { console.log('H6 WORKER CHECK FAILED:'); fails.forEach(f => console.log(' -', f)); process.exit(1); }
-console.log('H6 worker checks OK (first install, interrupted precache, update with an old page open, two tabs, rollback, clean-up)');
+console.log('H6 worker checks OK (first install, interrupted precache, update with an old page open, two tabs, rollback, clean-up, legacy v83/a8b1dfb first upgrade without metadata)');
