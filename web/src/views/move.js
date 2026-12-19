@@ -2,7 +2,7 @@
 import { L, PLACES, RIDES, S, V, egp, esc, t, topbar, view } from '../legacy/app.js';
 export function install_move_1(){
 V.move=()=>{const st=view.p.st||'form';const dests=['pyramids','gem','khan','tahrir','coptic','azhar'];
- return topbar(t('moveT'))+`<main class="stack"><div class="card stack"><label class="f">${t('from')}<select id="r-from"><option value="hotel">${S.profile.hotel?esc(S.profile.hotel):t('myHotel')}</option><option value="airport">Cairo Airport</option>${dests.map(k=>`<option value="${k}">${L(PLACES[k])}</option>`).join('')}</select></label>
+ return topbar(t('moveT'))+`<main class="stack"><div class="card stack"><label class="f">${t('from')}<select id="r-from"><option value="hotel">${S.profile.hotel?esc(S.profile.hotel):t('myHotel')}</option><option value="airport">${t('mv9Apt')}</option>${dests.map(k=>`<option value="${k}">${L(PLACES[k])}</option>`).join('')}</select></label>
  <label class="f">${t('to')}<select id="r-to">${dests.map((k,i)=>`<option value="${k}" ${i===1?'selected':''}>${L(PLACES[k])}</option>`).join('')}</select></label>${st==='form'?`<button class="btn" data-act="searchRides">${t('seeOptions')}</button>`:''}</div>
  ${st==='loading'?`<div class="card" style="text-align:center"><div class="spinner"></div><div class="small muted" style="margin-top:10px">${t('searching')}</div></div>`:''}
  ${st==='error'?`<div class="card" style="text-align:center"><div class="small">${t('error')}</div><button class="btn sm" style="margin-top:10px" data-act="searchRides">${t('retry')}</button></div>`:''}
