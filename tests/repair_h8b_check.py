@@ -27,7 +27,12 @@ async def count_body(pg, body): return await pg.evaluate(f"(__fakeDb.chat||[]).f
 VFAKE = r"""
 window.__chat = window.__chat || { rows: JSON.parse(sessionStorage.getItem('test-chat-rows') || '[]'), calls: [], next: 'ok', listFail: false };
 window.YC = { enabled: true, user: %s,
-  chatList: async () => (__chat.listFail ? { ok: false } : { ok: true, rows: JSON.parse(JSON.stringify(__chat.rows)) }),
+  // sprint 4: __chat.paged = newest-first pages of 100 (20261221_02); __chat.legacyCap = older server: oldest 200 only
+  chatList: async (before) => { if (__chat.listFail) return { ok: false };
+    const all = JSON.parse(JSON.stringify(__chat.rows)).sort((x, y) => x.id - y.id);
+    if (__chat.paged) { const below = all.filter(m => before == null || m.id < before).reverse(); return { ok: true, rows: below.slice(0, 100).reverse(), more: below.length > 100, complete: true }; }
+    if (__chat.legacyCap) return before ? { ok: true, rows: [], more: false, complete: false } : { ok: true, rows: all.slice(0, 200), more: false, complete: all.length < 200 };
+    return { ok: true, rows: all, more: false, complete: true }; },
   // retest 3: per-attempt references like migration 20261221_01; __chat.noIds = backend without it; __chat.statusFail = lookup fails
   chatSend: async (b, t, cid) => { __chat.calls.push([b, t, cid || null]); const c = __chat.next;
     const legacy = !cid || !!__chat.noIds;
@@ -44,7 +49,7 @@ window.YC = { enabled: true, user: %s,
     if (c === 'net') return { ok: false, code: 'uncertain' };
     if (c !== 'ok') return { ok: false, code: c };
     store(); return { ok: true }; },
-  chatStatus: async cid => { __chat.statusCalls = (__chat.statusCalls || 0) + 1; if (__chat.noIds) return { ok: false, legacy: true }; if (__chat.statusFail) return { ok: false };
+  chatStatus: async cid => { __chat.statusCalls = (__chat.statusCalls || 0) + 1; if (__chat.noIds) return { ok: false, legacy: true }; if (__chat.statusFail) return { ok: false }; if (__chat.unknown) return { ok: false, unknown: true };
     const m = __chat.rows.find(x => x.client_id === cid && x.sender === 'visitor'); return m ? { ok: true, stored: true, id: m.id } : { ok: true, stored: false }; },
   tipsFor: async () => ({ ok: true, rows: [] }), tipSubmit: async () => ({ ok: false }) };
 window.dispatchEvent(new Event('yalla-cloud'));
@@ -267,6 +272,48 @@ async def main():
                 check(await count_body(pg, body) == 1 and await pg.locator('#msg-check, #msg-mine').count() == 0, f'{W} [legacy {"stored" if stored else "missing"}] the person\'s choice leaves exactly one reply')
                 await pg.evaluate("sessionStorage.removeItem('test-chat'); 0")
                 await ctx.close()
+            # S11 (sprint 4) honest fallback history (staff)
+            def fill(n, extra=''): return f"for(let i=1;i<={n};i++)__fakeDb.chat.push({{id:1000+i,thread_user:{json.dumps(TH)},sender:i%3?'visitor':'team',topic:'trip',body:'hist '+i,created_at:new Date(Date.now()-86400000+i*1000).toISOString(),read:true}}); {extra} 0"
+            # failed refresh in legacy mode: stays unconfirmed, nothing to decide on, nothing sent
+            ctx, pg = await A['open_page'](b, width=width, seed={**S, 'clientIds': False, 'lostRpc': {'team_reply': True}})
+            await open_thread(pg); await pg.fill('#msg-reply', 'Legacy refresh fails'); await pg.click('#msg-send'); await pg.wait_for_timeout(400)
+            await pg.evaluate("__fakeDb.lostRpc={}; __fakeDb.failRpc={team_thread:'net'}; 0"); n0 = await rpc_n(pg, 'team_reply')
+            await pg.click('#msg-check'); await pg.wait_for_timeout(400)
+            check(await pg.locator('#msg-mine, #msg-again, #msg-keep').count() == 0 and await pg.locator('#msg-check').count() == 1 and await rpc_n(pg, 'team_reply') == n0 and 'Nothing was sent again' in await tv(pg), f'{W} legacy + failed refresh: still Not confirmed, no choice offered, nothing sent')
+            await ctx.close()
+            # older server, history beyond its 500-row cap: marked incomplete; no "send again" on a missing row
+            ctx, pg = await A['open_page'](b, width=width, seed={**S, 'clientIds': False, 'pages': False, 'lostRpc': {'team_reply': True}})
+            await pg.evaluate(fill(600)); await open_thread(pg)
+            check('only shows its first 500 messages' in await tv(pg), f'{W} capped legacy history is labelled incomplete')
+            await pg.fill('#msg-reply', 'Beyond the cap'); await pg.click('#msg-send'); await pg.wait_for_timeout(400)
+            await pg.evaluate("__fakeDb.lostRpc={}; 0"); n0 = await rpc_n(pg, 'team_reply')
+            await pg.click('#msg-check'); await pg.wait_for_timeout(400)
+            check(await pg.locator('#msg-keep').count() == 1 and await pg.locator('#msg-again').count() == 0 and await rpc_n(pg, 'team_reply') == n0, f'{W} capped list: no "send again", nothing sent')
+            await pg.click('#msg-keep'); await pg.wait_for_timeout(300)
+            check(await pg.input_value('#msg-reply') == 'Beyond the cap' and await count_body(pg, 'Beyond the cap') == 1 and await pg.locator('#msg-check, #msg-keep').count() == 0, f'{W} "keep as draft": text kept, nothing sent')
+            await ctx.close()
+            # paged server: the newest messages are shown and earlier ones are reachable
+            ctx, pg = await A['open_page'](b, width=width, seed={**S})
+            await pg.evaluate(fill(600)); await open_thread(pg)
+            t = await pg.inner_text('.thread'); n_before = t.count('hist ')
+            check('hist 600' in t and await pg.locator('#msg-older').count() == 1, f'{W} paged: newest message shown, earlier ones offered')
+            await pg.click('#msg-older'); await pg.wait_for_timeout(300)
+            check((await pg.inner_text('.thread')).count('hist ') > n_before, f'{W} paged: earlier messages load')
+            await ctx.close()
+            # identical text from someone else on an older server: still asks the person, never auto-resolved
+            ctx, pg = await A['open_page'](b, width=width, seed={**S, 'clientIds': False, 'failRpc': {'team_reply': 'net'}})
+            await open_thread(pg); await pg.fill('#msg-reply', 'Twin words'); await pg.click('#msg-send'); await pg.wait_for_timeout(400)
+            await pg.evaluate(f"__fakeDb.failRpc={{}}; __fakeDb.chat.push({{id:2001,thread_user:{json.dumps(TH)},sender:'team',topic:'trip',body:'Twin words',team_member:'other',created_at:new Date().toISOString(),read:false}}); 0"); n0 = await rpc_n(pg, 'team_reply')
+            await pg.click('#msg-check'); await pg.wait_for_timeout(400)
+            check(await pg.locator('#msg-mine').count() == 1 and 'It had arrived' not in await tv(pg) and await rpc_n(pg, 'team_reply') == n0, f'{W} identical text on an older server: the person decides, nothing automatic')
+            await ctx.close()
+            # references not intact on the server ('unknown'): unresolved, nothing sent
+            ctx, pg = await A['open_page'](b, width=width, seed={**S, 'failRpc': {'team_reply': 'net'}})
+            await open_thread(pg); await pg.fill('#msg-reply', 'Identity unknown'); await pg.click('#msg-send'); await pg.wait_for_timeout(400)
+            await pg.evaluate("__fakeDb.failRpc={}; __fakeDb.idsLost=true; 0"); n0 = await rpc_n(pg, 'team_reply')
+            await pg.click('#msg-check'); await pg.wait_for_timeout(400)
+            check('being restored' in await tv(pg) and await pg.locator('#msg-check').count() == 1 and await rpc_n(pg, 'team_reply') == n0, f'{W} status unknown: stays unresolved, nothing sent')
+            await ctx.close()
             # S8 refusal: Not sent, text kept
             ctx, pg = await A['open_page'](b, width=width, seed={**S})
             await open_thread(pg); await pg.fill('#msg-reply', 'x' * 5); await pg.evaluate("__fakeDb.failRpc={team_reply:'denied'}"); await pg.click('#msg-send'); await pg.wait_for_timeout(300)
@@ -364,6 +411,42 @@ async def main():
         left = await pg.evaluate("Object.keys(sessionStorage).filter(k=>k.startsWith('yalla-tc-'))")
         check(not left, f'[visitor] a late answer after Clear data recreates no chat text ({left})')
         await ctx.close()
+        # (sprint 4) honest fallback history (visitor)
+        ctx, pg = await vpage(b, V['GUEST']); await vteam(pg)
+        await pg.evaluate("__chat.noIds=true; __chat.next='lost'; 0"); await vsend(pg, 'V legacy refresh fails')
+        await pg.evaluate("__chat.next='ok'; __chat.listFail=true; 0"); n0 = await pg.evaluate(sends('V legacy refresh fails'))
+        await pg.click('[data-act=tcCheck]'); await pg.wait_for_timeout(400)
+        check(await pg.locator('[data-act=tcMine],[data-act=tcAgain],[data-act=tcKeep]').count() == 0 and await pg.locator('[data-act=tcCheck]').count() == 1 and await pg.evaluate(sends('V legacy refresh fails')) == n0, '[visitor] legacy + failed refresh: still Not confirmed, no choice, nothing sent')
+        await ctx.close()
+        ctx, pg = await vpage(b, V['GUEST'])
+        await pg.evaluate("for(let i=1;i<=250;i++)__chat.rows.push({id:i,sender:i%3?'visitor':'team',topic:'trip',body:'vh '+i,created_at:new Date().toISOString(),client_id:null}); __chat.noIds=true; __chat.legacyCap=true; 0"); await vteam(pg)
+        check('first 200 messages' in await vlog(pg), '[visitor] capped legacy history is labelled incomplete')
+        await pg.evaluate("__chat.next='lost'; 0"); await vsend(pg, 'V beyond cap')
+        await pg.evaluate("__chat.next='ok'; 0"); n0 = await pg.evaluate(sends('V beyond cap'))
+        await pg.click('[data-act=tcCheck]'); await pg.wait_for_timeout(400)
+        check(await pg.locator('[data-act=tcKeep]').count() == 1 and await pg.locator('[data-act=tcAgain]').count() == 0 and await pg.evaluate(sends('V beyond cap')) == n0, '[visitor] capped list: no "send again", nothing sent')
+        await pg.click('[data-act=tcKeep]'); await pg.wait_for_timeout(300)
+        check(await pg.input_value('#tc8-q') == 'V beyond cap' and await pg.evaluate(rowsn('V beyond cap')) == 1, '[visitor] "keep as draft": text kept, nothing sent')
+        await ctx.close()
+        ctx, pg = await vpage(b, V['GUEST'])
+        await pg.evaluate("for(let i=1;i<=250;i++)__chat.rows.push({id:i,sender:i%3?'visitor':'team',topic:'trip',body:'vp '+i,created_at:new Date().toISOString(),client_id:null}); __chat.paged=true; 0"); await vteam(pg)
+        l = await vlog(pg)
+        check('vp 250' in l and await pg.locator('[data-act=tcOlder]').count() == 1, '[visitor] paged: newest shown, earlier offered')
+        await pg.click('[data-act=tcOlder]'); await pg.wait_for_timeout(300)
+        check((await vlog(pg)).count('vp ') > l.count('vp '), '[visitor] paged: earlier messages load')
+        await ctx.close()
+        ctx, pg = await vpage(b, V['GUEST']); await vteam(pg)
+        await pg.evaluate("__chat.next='net'; 0"); await vsend(pg, 'V identity unknown')
+        await pg.evaluate("__chat.next='ok'; __chat.unknown=true; 0"); n0 = await pg.evaluate(sends('V identity unknown'))
+        await pg.click('[data-act=tcCheck]'); await pg.wait_for_timeout(400)
+        check('being restored' in await pg.inner_text('#tc8-form') and await pg.locator('[data-act=tcCheck]').count() == 1 and await pg.evaluate(sends('V identity unknown')) == n0, '[visitor] status unknown: unresolved, nothing sent')
+        await ctx.close()
+        ctx, pg = await vpage(b, V['GUEST']); await vteam(pg)
+        await pg.evaluate("__chat.noIds=true; __chat.next='net'; 0"); await vsend(pg, 'V twin words')
+        await pg.evaluate("__chat.next='ok'; __chat.rows.push({id:900,sender:'visitor',topic:'trip',body:'V twin words',created_at:new Date().toISOString(),client_id:null}); 0"); n0 = await pg.evaluate(sends('V twin words'))
+        await pg.click('[data-act=tcCheck]'); await pg.wait_for_timeout(400)
+        check(await pg.locator('[data-act=tcMine]').count() == 1 and await pg.evaluate(sends('V twin words')) == n0, '[visitor] identical text on an older server: the person decides, nothing automatic')
+        await ctx.close()
         # (retest 2) visitor: unconfirmed message across reload, and a live account change
         for stored in (True, False):
             ctx, pg = await vpage(b, V['GUEST']); await vteam(pg)
@@ -416,7 +499,7 @@ async def main():
         await actx.close(); await ctx.close(); await b.close()
     if FAILS:
         print('H8B CHECK FAILED:'); [print(' -', f) for f in FAILS]; sys.exit(1)
-    print('H8B checks OK (team chat: drafts per account and thread survive Refresh, redraw, reload and switches; loading / failed / refused / stale states with Retry and no Send on an unloaded thread; sending / sent / not confirmed; recovery note written and verified before any send; unconfirmed attempts survive reload and are resolved by their own reference (never by text), or by the person on a backend without references; failed lookups send nothing; Clear data covers staff and visitor text in the same tab; visitor guest and signed-in; visitor -> staff -> visitor)')
+    print('H8B checks OK (team chat: drafts per account and thread survive Refresh, redraw, reload and switches; loading / failed / refused / stale states with Retry and no Send on an unloaded thread; sending / sent / not confirmed; recovery note written and verified before any send; newest history reachable (pages) or labelled incomplete (capped legacy lists), with no "send again" on a partial or failed view and "unknown" kept unresolved; unconfirmed attempts survive reload and are resolved by their own reference (never by text), or by the person on a backend without references; failed lookups send nothing; Clear data covers staff and visitor text in the same tab; visitor guest and signed-in; visitor -> staff -> visitor)')
 
 async def run():
     try: await main()

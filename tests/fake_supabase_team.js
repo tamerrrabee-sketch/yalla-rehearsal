@@ -51,7 +51,7 @@ function missing(docs, kind) {
 
 function rpc(name, a) {
   calls.push(['rpc', name, a]);
-  const fr = (db.failRpc || {})[name]; if (fr) return failed(fr, name);
+  const fr = (db.failRpc || {})[name] || (name === 'team_thread_page' && (db.failRpc || {}).team_thread); if (fr) return failed(fr, name);   // a thread read fails the same way whichever way it is asked
   if (name === 'is_admin') return ok(isAdmin());
   if (!isAdmin() && name !== 'is_admin') return ok('not_team');
   // Phase 10 team chat (rules proven by supabase/tests/phase10_chat_test.sql)
@@ -64,7 +64,17 @@ function rpc(name, a) {
     return ok(Object.entries(by).map(([u, ms]) => { const l = ms[ms.length - 1]; return { thread_ref: u.slice(0, 8), thread_user: u, last_topic: l.topic, last_body: l.body, last_at: l.created_at, unread: ms.filter(m => m.sender === 'visitor' && !m.read).length, guest: u.endsWith('1') }; })
       .sort((a, b) => (a.last_at < b.last_at ? 1 : -1)));
   }
-  if (name === 'team_thread') { const ms = db.chat.filter(m => m.thread_user === a.p_user); ms.forEach(m => { if (m.sender === 'visitor') m.read = true; }); return ok(JSON.parse(JSON.stringify(ms))); }
+  // sprint 4: the legacy list returns the OLDEST 500 rows, like the real function; pages (20261221_02) newest first.
+  // db.pages === false = backend without the pages migration (function not found)
+  if (name === 'team_thread') { const ms = db.chat.filter(m => m.thread_user === a.p_user).sort((x, y) => x.id - y.id).slice(0, 500); ms.forEach(m => { if (m.sender === 'visitor') m.read = true; }); return ok(JSON.parse(JSON.stringify(ms))); }
+  if (name === 'team_thread_page') {
+    if (db.pages === false) return Promise.resolve({ data: null, error: { code: 'PGRST202', message: 'Could not find the function public.team_thread_page' } });
+    const lim = Math.max(1, Math.min(a.p_limit || 200, 500));
+    const ms = db.chat.filter(m => m.thread_user === a.p_user && (a.p_before == null || m.id < a.p_before)).sort((x, y) => y.id - x.id);
+    if (a.p_before == null) ms.forEach(m => { if (m.sender === 'visitor') m.read = true; });
+    const more = ms.length > lim;
+    return ok(JSON.parse(JSON.stringify(ms.slice(0, lim).map(m => ({ ...m, has_more: more })))));
+  }
   // Phase 11 alerts and case owners (rules proven by supabase/tests/phase11_test.sql)
   db.alerts = db.alerts || [];
   if (name === 'team_alerts_list') return ok(JSON.parse(JSON.stringify(db.alerts)).reverse());
@@ -89,7 +99,7 @@ function rpc(name, a) {
   if (name === 'team_reply_status') {
     if (db.clientIds === false) return noFn();
     const m = db.chat.find(x => x.thread_user === a.p_user && x.client_id === a.p_client_id && x.sender === 'team');
-    return ok(m ? 'ok:' + m.id : 'missing');
+    return ok(m ? 'ok:' + m.id : db.idsLost ? 'unknown' : 'missing');   // sprint 4: references not intact on the server
   }
   if (name === 'team_reply') {
     if ('p_client_id' in a) {
@@ -191,7 +201,7 @@ export function createClient() {
     } }; } },
     // retest H8B: rpcDelay[name] ms before the answer; lostRpc[name]: the call is carried out, then the answer is lost
     rpc: (name, a) => {
-      const dl = (db.rpcDelay || {})[name], lost = (db.lostRpc || {})[name];
+      const dl = (db.rpcDelay || {})[name] || (name === 'team_thread_page' && (db.rpcDelay || {}).team_thread), lost = (db.lostRpc || {})[name];
       const run = () => { const r = rpc(name, a); return lost ? Promise.resolve(r).then(x => (x && x.error ? x : { data: null, error: { message: 'Failed to fetch' } })) : r; };   // only an answer that was carried out is 'lost'
       return dl ? new Promise(res => setTimeout(res, dl)).then(run) : run();
     },

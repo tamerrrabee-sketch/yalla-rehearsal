@@ -356,10 +356,25 @@ else {
   };
 
   // ---- chat with the Yalla team (Phase 10, migration 20261217_03, D-036): guests may write; one thread per account ----
-  YC.chatList = async () => {
+  function noFn(e) { return !!e && (e.code === 'PGRST202' || /could not find the function/i.test(String(e.message || ''))); }
+  // Sprint 4: newest-first pages (migration 20261221_02) so the newest messages of a long conversation are always
+  // shown; rows come back oldest-first for display, with more = older messages exist. Without the migration the capped
+  // legacy list (oldest 200) is used and complete=false once it is full: newer messages may then be missing from it.
+  YC.chatPages = null;
+  const LEGACY_CAP = 200;
+  YC.chatList = async (before) => {
     const u = await ensureUser(); if (!u) return { ok: false };
-    const { data, error } = await sb.rpc('my_team_messages');
-    return error ? { ok: false } : { ok: true, rows: data || [] };
+    if (YC.chatPages !== false) {
+      let r; try { r = await sb.rpc('my_team_messages_page', { p_before: before || null, p_limit: 100 }); } catch (_) { return { ok: false }; }
+      if (!r.error) { YC.chatPages = true; const rows = (r.data || []).slice().reverse(); return { ok: true, rows, more: !!(r.data && r.data[0] && r.data.some(x => x.has_more)), complete: true }; }
+      if (!noFn(r.error)) return { ok: false };
+      YC.chatPages = false;
+    }
+    if (before) return { ok: true, rows: [], more: false, complete: false };
+    let r; try { r = await sb.rpc('my_team_messages'); } catch (_) { return { ok: false }; }
+    if (r.error) return { ok: false };
+    const rows = r.data || [];
+    return { ok: true, rows, more: false, complete: rows.length < LEGACY_CAP };
   };
   // Phase 11 (D-037, D-039): team alerts (anyone), unread team replies (no read marking), memories backup (full accounts).
   YC.alerts = async () => {
@@ -389,7 +404,6 @@ else {
   // most one message per reference and can say exactly whether that attempt was stored. Without it (function not
   // found, nothing executed) the attempt is sent the older way and marked 'legacy': it can then never be confirmed
   // automatically. YC.chatIds remembers which kind of backend answered (null until known).
-  const noFn = e => e && (e.code === 'PGRST202' || /could not find the function/i.test(String(e.message || '')));
   const sendRpc = async (args) => { try { return await sb.rpc('send_team_message', args); } catch (e) { return { thrown: true }; } };
   YC.chatIds = null;
   YC.chatSend = async (body, topic, cid) => {
@@ -408,6 +422,7 @@ else {
     let r; try { r = await sb.rpc('my_message_status', { p_client_id: cid }); } catch (_) { return { ok: false }; }
     if (r.error) { if (noFn(r.error)) { YC.chatIds = false; return { ok: false, legacy: true }; } return { ok: false }; }
     const s = String(r.data || ''); if (s.startsWith('ok:')) return { ok: true, stored: true, id: Number(s.slice(3)) };
+    if (s === 'unknown') return { ok: false, unknown: true };   // the server's references are not intact: unresolved, never 'missing'
     return s === 'missing' ? { ok: true, stored: false } : { ok: false };
   };
 
