@@ -236,6 +236,7 @@ function renderApplicant() {
   root.innerHTML = APP ? `<div style="margin-top:16px">${docsView()}</div>` : applyView();
 }
 
+const transportErr = er => !er.code && /fetch|network|timeout|abort|load failed|no answer/i.test(String(er.message || er));
 async function sendApplication(e) {
   e.preventDefault();
   const v = id => document.getElementById(id).value.trim(), msg = document.getElementById('ap-msg');
@@ -244,7 +245,9 @@ async function sendApplication(e) {
   const btn = e.submitter || document.querySelector('#appf [type=submit]'); btn.disabled = true;
   try {
     const { error } = await sb.from('provider_applications').insert(a);
-    if (error) { btn.disabled = false; msg.textContent = t('e_app_generic'); return; }   // refused: not stored, the form stays
+    // Retest 2: a transport failure reported as a result (not thrown) is just as uncertain as a thrown one; only a
+    // real refusal from the server means "not stored" and keeps the form.
+    if (error && !transportErr(error)) { btn.disabled = false; msg.textContent = t('e_app_generic'); return; }
   } catch (_) { /* no answer: it may be stored. Never offer the form again before the server has been asked (retest) */ }
   await loadDocs();
   if (LS.ok.app && APP) { toast(t('appSent')); renderApplicant(); return; }

@@ -127,8 +127,8 @@ async function start() {
   try { const th = sessionStorage.getItem(OPEN + STAFF); if (th) { tab = 'msgs'; chat = newChat(th); paused = true; } } catch (_) {}
   render();   // Loading states first
   await load(softRender); render();
-  sb.channel('team').on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'sos_events' }, async () => { toast('New SOS event recorded'); await load(); if (!panel) render(); }).subscribe();
-  setInterval(async () => { const ae = document.activeElement; if (paused || panel || (ae && root.contains(ae) && /INPUT|TEXTAREA|SELECT/.test(ae.tagName))) return; await load(); render(); }, 30000);
+  sb.channel('team').on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'sos_events' }, async () => { toast('New SOS event recorded'); await refreshAll(); }).subscribe();
+  setInterval(async () => { const ae = document.activeElement; if (paused || panel || (ae && root.contains(ae) && /INPUT|TEXTAREA|SELECT/.test(ae.tagName))) return; await refreshAll(); }, 30000);
 }
 
 // Retest H5: every list is read on its own and committed as soon as it answers (one slow list never holds the others
@@ -158,6 +158,7 @@ async function load(onEach) {
   const chatRead = readThread();
   await Promise.all([...Object.entries(lists).map(([k, pr]) => step(k, pr)), provs, chatRead]);
   if (fresh) LS.at = Date.now();
+  if (!Object.keys(LS.fail).length) LS.full = Date.now();   // retest 2: only a check in which every list answered is a full check
 }
 
 const sel = (table, id, cur, opts, label) => `<select data-t="${table}" data-id="${esc(id)}" aria-label="${esc(label)}">${opts.map(o => `<option ${o === cur ? 'selected' : ''}>${o}</option>`).join('')}</select>`;
@@ -362,6 +363,10 @@ function tabBody() {
   return refreshing + (stale.length ? `<p class="xs" role="status">Not refreshed since ${hhmm(Math.min(...stale.map(k => LS.ok[k])))}. Showing the rows loaded then.</p>` : '') + VIEWS[tab]();
 }
 // re-render as lists arrive, unless the team member is typing or a panel is open
+// Retest 2: every refresh (button, R key, Try again, auto, realtime) shows that it is running, keeps what is on screen
+// and fills each list in as it answers.
+let refreshing = 0;
+async function refreshAll() { refreshing++; softRender(); try { await load(softRender); } finally { refreshing--; } render(); }
 function softRender() { const ae = document.activeElement; if (panel || (ae && root.contains(ae) && /INPUT|TEXTAREA|SELECT/.test(ae.tagName))) return; render(); }
 // a figure from a list that has not loaded is unknown ('—'), or '…' while it is still being read; never a 0
 const known = key => !!LS.ok[key];
@@ -369,12 +374,14 @@ const kv = (key, num) => (known(key) ? num : LS.pending[key] ? '…' : '—');
 function render() {
   const n = { sos: D.sos.filter(x => x.status === 'new').length, reports: D.reports.filter(x => x.status === 'open').length, apps: D.apps.filter(x => (x.status || 'new') === 'new').length, docs: D.docs.filter(x => x.status === 'pending').length, tips: D.tips.filter(x => x.status === 'pending').length };
   const rev = D.reviews.length ? (D.reviews.reduce((a, x) => a + x.stars, 0) / D.reviews.length).toFixed(1) : '—';
-  const k = (id, label, num, alert, src = id) => { const v = kv(src, num), unk = !known(src);
-    return `<button class="kpi ${alert && !unk ? 'alert' : ''}" data-tab="${id}"${unk ? ` aria-label="${esc(label)}: ${LS.pending[src] ? 'loading' : 'unknown, the list did not load'}"` : ''}><span class="l">${label}</span><span class="n">${v}</span></button>`; };
-  root.innerHTML = `<main><div class="kpis">${k('sos', 'Open SOS alerts', n.sos, n.sos > 0)}${k('reports', 'Open complaints', n.reports, n.reports > 0)}${k('bookings', 'Bookings', D.bookings.filter(x => x.status !== 'cancelled').length)}${k('care', 'New care requests', D.care.filter(x => x.status === 'new').length, D.care.some(x => x.status === 'new'))}${k('apps', 'New provider applications', n.apps)}${k('docs', 'Documents to check', n.docs)}${k('tips', 'Tips to check', n.tips)}${k('msgs', 'Unread visitor messages', (D.threads || []).reduce((a, x) => a + (x.unread || 0), 0), (D.threads || []).some(x => x.unread), 'threads')}${k('reviews', 'Average rating', rev)}</div>
+  // retest 2: a figure's freshness is its own list's: a figure kept after that list failed to refresh says from when it is
+  const k = (id, label, num, alert, src = id) => { const v = kv(src, num), unk = !known(src), old = !unk && LS.fail[src] && LS.ok[src];
+    const aria = unk ? `${label}: ${LS.pending[src] ? 'loading' : 'unknown, the list did not load'}` : old ? `${label}: ${v}, as of ${hhmm(LS.ok[src])}; the last refresh of this list failed` : '';
+    return `<button class="kpi ${alert && !unk ? 'alert' : ''}" data-tab="${id}"${aria ? ` aria-label="${esc(aria)}"` : ''}><span class="l">${label}</span><span class="n">${v}</span>${old ? `<span class="xs muted">as of ${hhmm(LS.ok[src])}</span>` : ''}</button>`; };
+  root.innerHTML = `<main><p class="xs muted" id="rfst" role="status" aria-live="polite" aria-busy="${refreshing ? 'true' : 'false'}" style="margin:0 0 6px;min-height:1.2em">${refreshing ? 'Refreshing… figures and rows stay as they were until each list answers.' : ''}</p><div class="kpis">${k('sos', 'Open SOS alerts', n.sos, n.sos > 0)}${k('reports', 'Open complaints', n.reports, n.reports > 0)}${k('bookings', 'Bookings', D.bookings.filter(x => x.status !== 'cancelled').length)}${k('care', 'New care requests', D.care.filter(x => x.status === 'new').length, D.care.some(x => x.status === 'new'))}${k('apps', 'New provider applications', n.apps)}${k('docs', 'Documents to check', n.docs)}${k('tips', 'Tips to check', n.tips)}${k('msgs', 'Unread visitor messages', (D.threads || []).reduce((a, x) => a + (x.unread || 0), 0), (D.threads || []).some(x => x.unread), 'threads')}${k('reviews', 'Average rating', rev)}</div>
   <div class="tabs">${[['overview', 'Overview'], ['sos', 'SOS', n.sos], ['sosmap', 'SOS map'], ['reports', 'Complaints', n.reports], ['care', 'Care requests', D.care.filter(x => x.status === 'new').length], ['bookings', 'Bookings'], ['apps', 'Provider applications', n.apps], ['docs', 'Documents', n.docs], ['tips', 'Visitor tips', n.tips], ['msgs', 'Messages', (D.threads || []).reduce((a, x) => a + (x.unread || 0), 0)], ['alerts', 'Alerts for visitors', (D.alerts || []).filter(a => !a.withdrawn_at && new Date(a.ends_at) > new Date()).length], ['points', 'Loyalty points'], ['providers', 'Providers'], ['reviews', 'Ratings'], ['errors', 'App errors', D.errors.filter(x => Date.now() - new Date(x.created_at) < 86400000).length]].map(([id, l, c]) => `<button class="tab ${tab === id ? 'on' : ''}" data-tab="${id}" aria-pressed="${tab === id}">${l}${c ? ` (${c})` : ''}</button>`).join('')}<button class="tab" id="rf">↻ Refresh</button></div>
   <div class="tabs" style="margin-top:0"><input id="fq" placeholder="Filter this table…" aria-label="Filter this table" value="${esc(filterQ)}" class="filter"><button class="tab" id="csv">⬇ CSV</button><button class="tab" id="prt">Print</button><button class="tab ${paused ? 'on' : ''}" id="pz">${paused ? '▶ Resume auto-refresh' : 'Pause auto-refresh'}</button></div>
-  ${lateCases() ? `<p class="latebar" role="alert">${lateCases()} case${lateCases() > 1 ? 's are' : ' is'} past the reply-by time (complaints, care requests, messages). Assign an owner and reply.</p>` : ''}${staleBar()}<div id="tv">${tabBody()}</div><p class="xs muted" style="margin-top:14px">${LS.at ? `Last checked ${hhmm(LS.at)}. ` : ''}Keys: R refresh. Updates every 30 seconds unless paused or a form is open. New SOS alerts appear instantly while this page is open, and as phone notifications in the ntfy app.</p></main>`;
+  ${lateCases() ? `<p class="latebar" role="alert">${lateCases()} case${lateCases() > 1 ? 's are' : ' is'} past the reply-by time (complaints, care requests, messages). Assign an owner and reply.</p>` : ''}${staleBar()}<div id="tv">${tabBody()}</div><p class="xs muted" style="margin-top:14px">${LS.full && !Object.keys(LS.fail).length ? `All lists checked ${hhmm(LS.full)}. ` : LS.at ? `Some lists did not refresh; each one shows its own time. ` : ''}Keys: R refresh. Updates every 30 seconds unless paused or a form is open. New SOS alerts appear instantly while this page is open, and as phone notifications in the ntfy app.</p></main>`;
   afterRender();
   const f = document.querySelector('#lp, #rn, #ap-egp'); if (f) f.focus();
 }
@@ -451,7 +458,7 @@ async function submitPanel() {
 function wire() {
   document.addEventListener('keydown', async e => {
     if (e.key === 'Escape' && panel) { const t = panel; panel = null; render(); const b = document.querySelector(`[data-${{ rejectDoc: 'rejdoc', rejectApp: 'rejapp', approve: 'approve', unverify: 'verify', rejectTip: 'rejtip', hideTip: 'hidetip', adjust: 'adjust' }[t.type]}="${CSS.escape(t.id)}"]`); if (b) b.focus(); return; }
-    if ((e.key === 'r' || e.key === 'R') && !/INPUT|SELECT|TEXTAREA/.test(e.target.tagName) && !e.ctrlKey && !e.metaKey && !panel) { await load(); render(); toast('Updated'); }
+    if ((e.key === 'r' || e.key === 'R') && !/INPUT|SELECT|TEXTAREA/.test(e.target.tagName) && !e.ctrlKey && !e.metaKey && !panel) { await refreshAll(); toast(Object.keys(LS.fail).length ? 'Some lists still did not load' : 'Updated'); }
   });
   root.addEventListener('input', e => { if (e.target.id === 'fq') { filterQ = e.target.value; afterRender(); } if (e.target.id === 'lq') pts.q = e.target.value; if (e.target.id === 'msg-reply' && chat.open) { chat.draft = e.target.value.slice(0, 1000); putDraft(chat.open, chat.draft); } });   // H8B: every keystroke is kept
   root.addEventListener('submit', async e => {
@@ -500,7 +507,7 @@ function wire() {
     if (wd) { wd.disabled = true; const r = await rpcCode('team_withdraw_alert', { p_id: Number(wd.dataset.alwd) }); toast(r === 'ok' ? 'Withdrawn. It disappears from the app at its next check.' : (ALERT_CODE[r] || r)); await load(); render(); return; }
     const rg = e.target.closest('[data-range]'); if (rg) { range = +rg.dataset.range; render(); return; }
     if (e.target.id === 'pz') { paused = !paused; render(); return; }
-    if (e.target.id === 'rl' || e.target.id === 'rl2') { e.target.disabled = true; await load(); render(); toast(Object.keys(LS.fail).length ? 'Some lists still did not load' : 'Updated'); return; }
+    if (e.target.id === 'rl' || e.target.id === 'rl2') { e.target.disabled = true; await refreshAll(); toast(Object.keys(LS.fail).length ? 'Some lists still did not load' : 'Updated'); return; }
     if (e.target.id === 'prt') { window.print(); return; }
     if (e.target.id === 'csv') { const rows = [...document.querySelectorAll('#tv table tr')].filter(tr => tr.style.display !== 'none').map(tr => [...tr.children].map(td => csvCell(td.querySelector('select') ? td.querySelector('select').value : td.querySelector('input[type=checkbox]') ? (td.querySelector('input').checked ? 'yes' : 'no') : td.innerText)).join(',')); const blob = new Blob(['﻿' + rows.join('\n')], { type: 'text/csv' }); const l = document.createElement('a'); l.href = URL.createObjectURL(blob); l.download = 'yalla-' + tab + '-' + new Date().toISOString().slice(0, 10) + '.csv'; l.click(); return; }
     const t = e.target.closest('[data-tab]'); if (t) { tab = t.dataset.tab; panel = null; render(); return; }
@@ -532,7 +539,7 @@ function wire() {
       else if (unsure) { p.state = 'unconfirmed'; c.msg = 'No answer from the server. Check before sending again, so the visitor does not get it twice.'; }
       else { c.pend = null; c.msg = 'Not sent: ' + code + '. Your text is still in the box.'; }
       if (chat === c) { render(); const r = document.getElementById('msg-reply'); if (r) r.focus(); } return; }
-    if (e.target.id === 'rf') { await load(); render(); toast('Updated'); return; }
+    if (e.target.id === 'rf') { e.target.disabled = true; await refreshAll(); toast(Object.keys(LS.fail).length ? 'Some lists still did not load' : 'Updated'); return; }
     if (e.target.id === 'pn-no') { panel = null; render(); return; }
     if (e.target.id === 'rn-ok' || e.target.id === 'ap-ok') { await submitPanel(); return; }
     if (e.target.id === 'lp-ok') { await submitAdjust(); return; }

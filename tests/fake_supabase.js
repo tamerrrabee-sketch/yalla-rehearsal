@@ -25,6 +25,7 @@ function query(table) {
       if (db.failInsert) return Promise.resolve({ data: null, error: { message: 'network' } });
       db.applications.push({ id: uid(), ...row, status: 'new', created_at: new Date().toISOString() });
       if (db.lostInsert) return Promise.reject(new TypeError('Failed to fetch'));   // retest: stored, answer lost
+      if (db.lostInsertResolved) return Promise.resolve({ data: null, error: { message: 'TypeError: Failed to fetch', code: '' } });   // retest 2: stored, transport error returned as a result
       return Promise.resolve({ data: null, error: null });
     },
     then(res, rej) { calls.push(['from', table]); const dl = (db.delay || {})[table]; if (dl && !this.__d) { this.__d = 1; return new Promise(r => setTimeout(r, dl)).then(() => this.then(res, rej)); }   // retest: slow list

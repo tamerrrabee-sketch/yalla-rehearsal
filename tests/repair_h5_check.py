@@ -149,6 +149,37 @@ async def main():
             check(await pg.locator('#appf').count() == 0 and n_apps == 1, f'once the server answers, the stored application shows (one application, {n_apps})')
         else: FAILS.append('missing #appf for a new applicant (P7)')
         await ctx.close()
+        # P9 (retest 2) stored, then a transport error returned as a result (not thrown): same as uncertain
+        ctx, pg = await P['open_page'](b, 'en', seed={**S, 'provider': None, 'documents': []})
+        if await pg.locator('#appf').count():
+            await pg.fill('#ap-n', 'Mona Driver'); await pg.fill('#ap-p', '+20 100 123 4567'); await pg.select_option('#ap-k', 'driver'); await pg.fill('#ap-c', 'Luxor')
+            await pg.evaluate("__fakeDb.lostInsertResolved=true; __fakeDb.failRpc={my_provider_application:'net'}")
+            await pg.click('#appf [type=submit]'); await pg.wait_for_timeout(600)
+            locked = await pg.locator('#appf').count() == 0 or await pg.locator('#appf [type=submit][disabled]').count() == 1
+            check(locked and 'not confirmed yet' in await pg.evaluate("document.body.innerText"), 'resolved transport error: form locked, not confirmed, eligibility rechecked')
+            await pg.evaluate("__fakeDb.failRpc={}"); 
+            if await pg.locator('#who-retry').count(): await pg.click('#who-retry'); await pg.wait_for_timeout(700)
+            n_apps = await pg.evaluate("__fakeDb.applications.length")
+            check(await pg.locator('#appf').count() == 0 and n_apps == 1, f'resolved transport error: after a fresh lookup the one stored application shows ({n_apps})')
+        else: FAILS.append('missing #appf for a new applicant (P9)')
+        await ctx.close()
+        # A11 (retest 2) an ordinary delayed Refresh says it is refreshing and keeps what is shown
+        ctx, pg = await A['open_page'](b, seed={**S2})
+        before = await kpi(pg, 'Open complaints')
+        await pg.evaluate("__fakeDb.delay={reports:2200}")
+        await pg.click('#rf'); await pg.wait_for_timeout(250)
+        st = await pg.evaluate("(document.getElementById('rfst')||{}).textContent||''")
+        busy = await pg.evaluate("(document.getElementById('rfst')||{getAttribute:()=>null}).getAttribute('aria-busy')")
+        check('Refreshing' in st and busy == 'true' and await kpi(pg, 'Open complaints') == before, f'delayed Refresh: accessible refreshing state, figures kept ({st!r}, busy={busy})')
+        await pg.wait_for_timeout(2600)
+        check('Refreshing' not in await pg.evaluate("(document.getElementById('rfst')||{}).textContent||''"), 'refreshing state ends when the lists have answered')
+        # A12 a figure kept after its own list failed says from when it is; the footer does not claim a full check
+        await pg.evaluate("__fakeDb.delay={}; __fakeDb.fail={reports:'net'}"); await pg.click('#rf'); await pg.wait_for_timeout(500)
+        lab = await pg.evaluate("(()=>{const k=[...document.querySelectorAll('.kpi')].find(x=>x.innerText.includes('Open complaints'));return k?(k.getAttribute('aria-label')||''):''})()")
+        foot = await pg.evaluate("document.body.innerText")
+        check('as of' in lab and 'last refresh of this list failed' in lab, f'stale KPI tied to its own list ({lab!r})')
+        check('All lists checked' not in foot and 'each one shows its own time' in foot, 'footer does not present a partial refresh as a full check')
+        await ctx.close()
         # P8 provider: a slow requests list says Loading while the rest of the desk works
         ctx, pg = await P['open_page'](b, 'en', seed={**S, 'delay': {'bookings': 2500}})
         t = await txt(pg)
