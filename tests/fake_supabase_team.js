@@ -177,7 +177,12 @@ export function createClient() {
       calls.push(['signedUrl', bucket, path, secs]);
       return ok({ signedUrl: location.origin + '/signed-file?path=' + encodeURIComponent(path) });
     } }; } },
-    rpc,
+    // retest H8B: rpcDelay[name] ms before the answer; lostRpc[name]: the call is carried out, then the answer is lost
+    rpc: (name, a) => {
+      const dl = (db.rpcDelay || {})[name], lost = (db.lostRpc || {})[name];
+      const run = () => { const r = rpc(name, a); return lost ? Promise.resolve(r).then(() => ({ data: null, error: { message: 'Failed to fetch' } })) : r; };
+      return dl ? new Promise(res => setTimeout(res, dl)).then(run) : run();
+    },
     channel() { const c = { on: () => c, subscribe: () => c }; return c; },
   };
 }

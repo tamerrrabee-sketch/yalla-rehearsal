@@ -391,6 +391,7 @@ document.addEventListener('click',async e=>{const el=e.target.closest('[data-act
   const cl=window.YC&&YC.clearLocal?YC.clearLocal():(()=>{try{localStorage.removeItem('yalla-outbox');return {ok:localStorage.getItem('yalla-outbox')===null}}catch(_){return {ok:false}}})();
   let keyGone=false;if(cl.ok){try{localStorage.removeItem(KEY);keyGone=localStorage.getItem(KEY)===null}catch(_){keyGone=false}}
   if(!cl.ok||!keyGone){toast(t('rs9Fail'));render();break}
+  try{Object.keys(sessionStorage).filter(k=>k.startsWith('yalla-tc-draft:')).forEach(k=>sessionStorage.removeItem(k))}catch(_){}   // unsent team-chat drafts go too (H8B)
   LIVE.undoDoc=null;LIVE.shared=null;S=Object.assign(JSON.parse(JSON.stringify({lang:S.lang,onboarded:false,profile:{name:'',nationality:'DE',purpose:'ancient',who:'solo',budget:'mid',access:false,arrive:'',days:3,interests:['history','food']},currency:'EUR',itin:defaultItin,bookings:[],reports:[],visa:{},depart:{},care:{step:0,hospital:null}})));save();stack=[];view={name:'welcome',p:{}};render();
   toast((cl.signedIn?t('rs9DoneAcct',{e:cl.email}):cl.guest?t('rs9DoneGuest'):t('rs9DoneOff'))+(cl.sending?' '+t('rs9Sending',{n:cl.sending}):''));break}
  }

@@ -387,8 +387,10 @@ else {
   YC.canBackup = () => !!jbUser();
   YC.chatSend = async (body, topic) => {
     const u = await ensureUser(); if (!u) return { ok: false, code: 'sign_in_required' };
-    const { data, error } = await sb.rpc('send_team_message', { p_body: body, p_topic: topic || 'general' });
-    if (error) return { ok: false, code: 'error' };
+    let data, error;
+    try { ({ data, error } = await sb.rpc('send_team_message', { p_body: body, p_topic: topic || 'general' })); }
+    catch (e) { return { ok: false, code: 'uncertain' }; }   // no answer: the message may have been stored (retest H8B)
+    if (error) return { ok: false, code: /fetch|network|timeout|abort|load failed/i.test(String(error.message || '')) ? 'uncertain' : 'error' };
     const s = String(data || '');
     return s.startsWith('ok:') ? { ok: true, id: Number(s.slice(3)) } : { ok: false, code: s };
   };

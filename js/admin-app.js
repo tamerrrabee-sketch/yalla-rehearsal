@@ -49,7 +49,30 @@ let tab = 'sos', range = 30, paused = false, filterQ = '';
 let panel = null;   // { type: 'rejectDoc' | 'rejectApp' | 'unverify' | 'approve' | 'rejectTip' | 'hideTip' | 'adjust', id }
 // Loyalty look-up (kept across renders; not reloaded by auto-refresh so a look-up is audited once per request).
 let pts = { q: '', acct: null, hist: [], state: 'idle', msg: '' };
-let chat = { open: null, rows: [], draft: '', busy: false, msg: '' }; // Phase 10 team chat: open thread (visitor account id)
+// Phase 10 team chat: open thread (visitor account id).
+// Retest H8B: read = 'loading' | 'ok' | 'fail' | 'denied' for the open thread (readAt = last good read); pend = a reply
+// whose fate is not known yet ({ body, before, state: 'sending' | 'unconfirmed' }). Drafts are kept per staff account
+// and thread in this tab's sessionStorage, so Refresh, re-renders and a page reload never drop them.
+let STAFF = null;
+const settleP = p => Promise.resolve(p).then(r => r || { data: null, error: { message: 'no answer' } }, e => ({ data: null, error: { message: String((e && e.message) || e || 'network') } }));
+const DRAFT = 'yalla-staff-draft:', OPEN = 'yalla-staff-open:';
+const dKey = th => DRAFT + (STAFF || '?') + ':' + th;
+const getDraft = th => { try { return sessionStorage.getItem(dKey(th)) || ''; } catch (_) { return ''; } };
+const putDraft = (th, v) => { try { if (v) sessionStorage.setItem(dKey(th), v); else sessionStorage.removeItem(dKey(th)); } catch (_) {} };
+const putOpen = th => { try { if (th) sessionStorage.setItem(OPEN + STAFF, th); else sessionStorage.removeItem(OPEN + STAFF); } catch (_) {} };
+const dropDrafts = () => { try { Object.keys(sessionStorage).filter(k => k.startsWith(DRAFT) || k.startsWith(OPEN)).forEach(k => sessionStorage.removeItem(k)); } catch (_) {} };
+const newChat = open => ({ open: open || null, rows: [], draft: open ? getDraft(open) : '', busy: false, msg: '', read: open ? 'loading' : null, readAt: 0, pend: null });
+let chat = newChat(null);
+// An answer that never came (network, timeout) may still have been stored: that is "not confirmed", never "not sent".
+const uncertain = code => /^error:.*(fetch|network|timeout|abort|load failed|no answer)/i.test(code);
+async function readThread() {
+  const want = chat.open; if (!want) return;
+  const tt = await settleP(sb.rpc('team_thread', { p_user: want }));
+  if (chat.open !== want) return;   // switched threads meanwhile: this answer belongs to another conversation
+  if (!tt.error && Array.isArray(tt.data)) { chat.rows = tt.data; chat.read = 'ok'; chat.readAt = Date.now(); }
+  else chat.read = isDenied(tt.error) ? 'denied' : 'fail';   // keep the rows already shown (if any)
+}
+const sameTeam = (rows, body) => rows.filter(m => m.sender === 'team' && String(m.body).trim() === body).length;
 let alertMsg = ''; // Phase 11 alerts form status
 
 function captcha() {
@@ -88,7 +111,9 @@ async function start() {
   const { data: ok, error: aerr } = await sb.rpc('is_admin').then(x => x, e => ({ data: null, error: e || {} }));
   if (aerr || (ok !== true && ok !== false)) return accessUnknown(u.email);   // H5: a failed check is not a "no"
   if (!ok) { await sb.auth.signOut(); return login(`${u.email} is not on the Yalla team list yet. Ask the project owner to add it in Supabase (table: admins).`); }
-  document.getElementById('who').textContent = u.email; const out = document.getElementById('out'); out.hidden = false; out.onclick = async () => { await sb.auth.signOut(); login(); };
+  document.getElementById('who').textContent = u.email; const out = document.getElementById('out'); out.hidden = false; out.onclick = async () => { dropDrafts(); chat = newChat(null); await sb.auth.signOut(); login(); };
+  STAFF = u.id;   // drafts are kept per staff account
+  try { const th = sessionStorage.getItem(OPEN + STAFF); if (th) { tab = 'msgs'; chat = newChat(th); paused = true; } } catch (_) {}
   render();   // Loading states first
   await load(softRender); render();
   sb.channel('team').on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'sos_events' }, async () => { toast('New SOS event recorded'); await load(); if (!panel) render(); }).subscribe();
@@ -119,7 +144,7 @@ async function load(onEach) {
     if (!privOk) { LS.fail.providers = 1; if (isDenied(pp && pp.error)) LS.denied.providers = 1; }
     if (onEach) onEach();
   });
-  const chatRead = chat.open ? settle(sb.rpc('team_thread', { p_user: chat.open })).then(tt => { if (!tt.error && tt.data) chat.rows = tt.data; }) : Promise.resolve();
+  const chatRead = readThread();
   await Promise.all([...Object.entries(lists).map(([k, pr]) => step(k, pr)), provs, chatRead]);
   if (fresh) LS.at = Date.now();
 }
@@ -209,9 +234,11 @@ const VIEWS = {
       const th = T.find(x => x.thread_user === chat.open) || {};
       return `<p><button class="btn sec sm" id="msg-back">← All conversations</button></p><h2 class="h">Conversation ${esc(String(chat.open).slice(0, 8))} ${th.guest ? '<span class="tag">guest</span>' : ''} ${th.last_topic ? tag(TOPIC_NAME[th.last_topic] || th.last_topic) : ''}</h2>
       <p class="xs muted">Reply in the visitor’s language when you can. Never ask for card numbers or passwords. For emergencies tell them to call 122 (police) or 123 (ambulance) first.</p>
-      <div class="thread">${chat.rows.map(m => `<div class="tmsg ${m.sender}"><div dir="auto" style="white-space:pre-wrap">${esc(m.body)}</div><div class="xs muted">${m.sender === 'team' ? 'Team' + (m.team_member ? ' · ' + esc(m.team_member) : '') : 'Visitor'} · ${when(m.created_at)} · ${esc(TOPIC_NAME[m.topic] || m.topic)}</div></div>`).join('') || '<div class="empty">No messages.</div>'}</div>
+      ${chatState()}
+      <div class="thread">${chat.readAt ? (chat.rows.map(m => `<div class="tmsg ${m.sender}"><div dir="auto" style="white-space:pre-wrap">${esc(m.body)}</div><div class="xs muted">${m.sender === 'team' ? 'Team' + (m.team_member ? ' · ' + esc(m.team_member) : '') : 'Visitor'} · ${when(m.created_at)} · ${esc(TOPIC_NAME[m.topic] || m.topic)}</div></div>`).join('') || '<div class="empty">No messages in this conversation yet.</div>') : ''}
+      ${chat.pend ? `<div class="tmsg team" aria-live="polite"><div dir="auto" style="white-space:pre-wrap">${esc(chat.pend.body)}</div><div class="xs muted">${chat.pend.state === 'sending' ? 'Sending…' : '<b>Not confirmed</b>: it may or may not have reached the visitor.'}</div></div>` : ''}</div>
       <label class="f">Your reply<textarea id="msg-reply" rows="4" maxlength="1000" dir="auto">${esc(chat.draft)}</textarea></label>
-      <p><button class="btn" id="msg-send" ${chat.busy ? 'disabled' : ''}>Send reply</button> <span id="msg-st" role="status">${esc(chat.msg)}</span></p>`;
+      <p>${chat.pend && chat.pend.state === 'unconfirmed' ? `<button class="btn" id="msg-check">Check, and send only if it is missing</button>` : `<button class="btn" id="msg-send" ${chat.busy || !chat.readAt ? 'disabled' : ''}>Send reply</button>`} <span id="msg-st" role="status">${esc(chat.msg || (!chat.readAt ? 'Send is available once this conversation has loaded.' : ''))}</span></p>`;
     }
     return `<h2 class="h">Visitor messages (${T.length})</h2><p class="xs muted">Visitors write from “Chat with the Yalla team”. If configured, incoming messages can queue a phone notification without message text. Check the dashboard for the source of truth. The app tells visitors there is no 24-hour cover yet.</p>` +
       (T.length ? `${teamNames()}<table class="docs"><tr><th>Last message</th><th>Account</th><th>Topic</th><th>Text</th><th>Unread</th><th>Owner</th><th>First reply</th><th class="acts"></th></tr>${T.map(x => `<tr><td>${when(x.last_at)}</td><td data-l="Account">${esc(String(x.thread_ref))}${x.guest ? ' <span class="tag">guest</span>' : ''}</td><td data-l="Topic">${tag(TOPIC_NAME[x.last_topic] || x.last_topic)}</td><td data-l="Text"><div dir="auto" class="tlast">${esc(x.last_body)}</div></td><td data-l="Unread">${x.unread ? `<b>${x.unread}</b>` : '0'}</td><td data-l="Owner">${ownerCell('chat', x.thread_user)}</td><td data-l="First reply">${dueCell(x.last_at, 'chat', x.unread > 0)}</td><td class="acts"><button class="btn sm" data-msgopen="${esc(x.thread_user)}">Open</button></td></tr>`).join('')}</table>` : '<div class="empty">No visitor messages yet.</div>');
@@ -348,8 +375,17 @@ function afterRender() {
 
 const pmsg = m => { const e = document.getElementById('pn-msg'); if (e) e.textContent = m; };
 async function rpcCode(name, args) {
-  const { data, error } = await sb.rpc(name, args);
+  const { data, error } = await settleP(sb.rpc(name, args));
   return error ? 'error:' + error.message : String(data);
+}
+// Retest H8B: loading, failed, stale and confirmed-empty look different; a failed read shows Retry, never "No messages".
+function chatState() {
+  if (chat.read === 'loading') return chat.readAt ? '<p class="xs muted" role="status">Refreshing this conversation…</p>' : '<div class="empty" role="status" aria-busy="true">Loading this conversation…</div>';
+  if (chat.read === 'fail' || chat.read === 'denied') {
+    const why = chat.read === 'denied' ? 'Your sign-in has no access to this conversation.' : 'This conversation could not be loaded.';
+    return `<div class="stalebar" role="alert"><p>${why} ${chat.readAt ? `Showing messages from ${when(new Date(chat.readAt).toISOString())}; newer ones may be missing.` : 'Nothing is shown because it did not load, not because it is empty.'}</p><button class="btn sm" id="msg-retry">Try again</button></div>`;
+  }
+  return '';
 }
 
 async function lookup(q, quiet) {
@@ -406,7 +442,7 @@ function wire() {
     if (e.key === 'Escape' && panel) { const t = panel; panel = null; render(); const b = document.querySelector(`[data-${{ rejectDoc: 'rejdoc', rejectApp: 'rejapp', approve: 'approve', unverify: 'verify', rejectTip: 'rejtip', hideTip: 'hidetip', adjust: 'adjust' }[t.type]}="${CSS.escape(t.id)}"]`); if (b) b.focus(); return; }
     if ((e.key === 'r' || e.key === 'R') && !/INPUT|SELECT|TEXTAREA/.test(e.target.tagName) && !e.ctrlKey && !e.metaKey && !panel) { await load(); render(); toast('Updated'); }
   });
-  root.addEventListener('input', e => { if (e.target.id === 'fq') { filterQ = e.target.value; afterRender(); } if (e.target.id === 'lq') pts.q = e.target.value; });
+  root.addEventListener('input', e => { if (e.target.id === 'fq') { filterQ = e.target.value; afterRender(); } if (e.target.id === 'lq') pts.q = e.target.value; if (e.target.id === 'msg-reply' && chat.open) { chat.draft = e.target.value.slice(0, 1000); putDraft(chat.open, chat.draft); } });   // H8B: every keystroke is kept
   root.addEventListener('submit', async e => {
     if (e.target.id === 'lf') { e.preventDefault(); lookup(document.getElementById('lq').value); return; }
     if (e.target.id === 'al-form') {
@@ -457,11 +493,27 @@ function wire() {
     if (e.target.id === 'prt') { window.print(); return; }
     if (e.target.id === 'csv') { const rows = [...document.querySelectorAll('#tv table tr')].filter(tr => tr.style.display !== 'none').map(tr => [...tr.children].map(td => csvCell(td.querySelector('select') ? td.querySelector('select').value : td.querySelector('input[type=checkbox]') ? (td.querySelector('input').checked ? 'yes' : 'no') : td.innerText)).join(',')); const blob = new Blob(['﻿' + rows.join('\n')], { type: 'text/csv' }); const l = document.createElement('a'); l.href = URL.createObjectURL(blob); l.download = 'yalla-' + tab + '-' + new Date().toISOString().slice(0, 10) + '.csv'; l.click(); return; }
     const t = e.target.closest('[data-tab]'); if (t) { tab = t.dataset.tab; panel = null; render(); return; }
-    const mo = e.target.closest('[data-msgopen]'); if (mo) { chat = { open: mo.dataset.msgopen, rows: [], draft: '', busy: false, msg: '' }; paused = true; await load(); render(); const r = document.getElementById('msg-reply'); if (r) r.focus(); return; }
-    if (e.target.id === 'msg-back') { chat = { open: null, rows: [], draft: '', busy: false, msg: '' }; paused = false; await load(); render(); return; }
-    if (e.target.id === 'msg-send') { const ta = document.getElementById('msg-reply'); const body = (ta ? ta.value : '').trim(); if (!body) return; chat.draft = body; chat.busy = true; chat.msg = 'Sending…'; render();
-      const code = await rpcCode('team_reply', { p_user: chat.open, p_body: body }); chat.busy = false;
-      if (code.startsWith('ok:')) { chat.draft = ''; chat.msg = 'Sent. The visitor sees it in the app.'; await load(); } else chat.msg = 'Not sent: ' + code;
+    const mo = e.target.closest('[data-msgopen]'); if (mo) { chat = newChat(mo.dataset.msgopen); putOpen(chat.open); paused = true; render(); await load(softRender); render(); const r = document.getElementById('msg-reply'); if (r) r.focus(); return; }
+    if (e.target.id === 'msg-back') { chat = newChat(null); putOpen(null); paused = false; await load(); render(); return; }
+    if (e.target.id === 'msg-retry') { e.target.disabled = true; chat.read = 'loading'; render(); await readThread(); render(); return; }
+    if (e.target.id === 'msg-send' || e.target.id === 'msg-check') {
+      const th = chat.open, ta = document.getElementById('msg-reply');
+      if (e.target.id === 'msg-check') {   // an earlier reply was not confirmed: look before sending it again
+        const p = chat.pend; e.target.disabled = true; chat.msg = 'Checking the conversation…'; render();
+        await readThread();
+        if (chat.open !== th) return;
+        if (chat.read !== 'ok') { chat.msg = 'Still could not check the conversation. Nothing was sent again. Try again.'; render(); return; }
+        if (sameTeam(chat.rows, p.body) > p.before) { chat.pend = null; chat.draft = ''; putDraft(th, ''); chat.msg = 'It had arrived. Sent; the visitor sees it in the app.'; render(); return; }
+        chat.pend = null; if (ta) ta.value = p.body;
+      }
+      const body = (ta ? ta.value : chat.draft).trim(); if (!body || chat.busy || !chat.readAt) return;
+      chat.draft = body; putDraft(th, body); chat.busy = true; chat.pend = { body, before: sameTeam(chat.rows, body), state: 'sending' }; chat.msg = 'Sending…'; render();
+      const code = await rpcCode('team_reply', { p_user: th, p_body: body });
+      if (chat.open !== th) return;
+      chat.busy = false;
+      if (code.startsWith('ok:')) { chat.pend = null; chat.draft = ''; putDraft(th, ''); chat.msg = 'Sent. The visitor sees it in the app.'; await readThread(); }
+      else if (uncertain(code)) { chat.pend.state = 'unconfirmed'; chat.msg = 'No answer from the server. Check before sending again, so the visitor does not get it twice.'; }
+      else { chat.pend = null; chat.msg = 'Not sent: ' + code + '. Your text is still in the box.'; }
       render(); const r = document.getElementById('msg-reply'); if (r) r.focus(); return; }
     if (e.target.id === 'rf') { await load(); render(); toast('Updated'); return; }
     if (e.target.id === 'pn-no') { panel = null; render(); return; }
