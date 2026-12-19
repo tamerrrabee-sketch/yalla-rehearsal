@@ -67,6 +67,7 @@ jobs:
           python tests/repair_history_check.py
           python tests/repair_labels_check.py
           python tests/repair_langpack_check.py
+          python tests/repair_tools_check.py
 
   load-script:
     # Phase 7 step 4: checks the k6 staging load-test script against a local mock (refuses production; books

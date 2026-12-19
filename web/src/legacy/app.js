@@ -78,6 +78,7 @@ const L=o=>o?(S.lang!=='en'&&S.lang!=='ar'&&o[S.lang]?o[S.lang]:S.lang==='ar'&&o
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 // ---------------- data (all sample) ----------------
 const NAT={DE:{en:'Germany',ar:'ألمانيا'},GB:{en:'United Kingdom',ar:'المملكة المتحدة'},US:{en:'United States',ar:'الولايات المتحدة'},CN:{en:'China',ar:'الصين'},SA:{en:'Saudi Arabia',ar:'السعودية'},IT:{en:'Italy',ar:'إيطاليا'},FR:{en:'France',ar:'فرنسا'},IN:{en:'India',ar:'الهند'},NG:{en:'Nigeria',ar:'نيجيريا'}};
+const RATE0={EGP:1,USD:0.02,EUR:0.019,GBP:0.016,SAR:0.077,AED:0.075,KWD:0.0063,CNY:0.15,JPY:3.1,INR:1.75,RUB:1.6,TRY:0.7,CHF:0.017,CAD:0.028,AUD:0.031};   // sanity reference for live rates
 const RATES={EGP:1,USD:0.02,EUR:0.019,GBP:0.016,SAR:0.077,AED:0.075,KWD:0.0063,CNY:0.15,JPY:3.1,INR:1.75,RUB:1.6,TRY:0.7,CHF:0.017,CAD:0.028,AUD:0.031}; // demo rates
 const SYM={EGP:'EGP',USD:'$',EUR:'€',GBP:'£',AED:'AED ',KWD:'KWD ',CNY:'¥',JPY:'¥',INR:'₹',RUB:'₽',TRY:'₺',CHF:'CHF ',CAD:'C$',AUD:'A$',SAR:'SAR'};
 const PLACES=data_PLACES;
@@ -396,7 +397,7 @@ const cacheSet=(k,v)=>{try{localStorage.setItem(k,JSON.stringify({at:Date.now(),
 const bullets=a=>`<ul class="blist small">${a.map(x=>`<li>${esc(x)}</li>`).join('')}</ul>`;
 const dlFile=(name,type,data)=>{const l=document.createElement('a');l.href=URL.createObjectURL(data instanceof Blob?data:new Blob([data],{type}));l.download=name;document.body.appendChild(l);l.click();setTimeout(()=>{URL.revokeObjectURL(l.href);l.remove()},1500)};
 function openOut(url){const w=window.open('','_blank');if(w){try{w.opener=null}catch(_){}w.location=url}else location.href=url}
-function withPos(cb){if(!navigator.geolocation){cb(null);return}navigator.geolocation.getCurrentPosition(p=>{LIVE.pos=[p.coords.latitude,p.coords.longitude];cb(LIVE.pos)},()=>cb(LIVE.pos||null),{enableHighAccuracy:true,timeout:8000,maximumAge:60000})}
+function withPos(cb,fresh){if(!navigator.geolocation){cb(null);return}navigator.geolocation.getCurrentPosition(p=>{LIVE.pos=[p.coords.latitude,p.coords.longitude];cb(LIVE.pos)},()=>cb(fresh?null:(LIVE.pos||null)),{enableHighAccuracy:true,timeout:fresh?15000:8000,maximumAge:fresh?10000:60000})}   // fresh: no stale fallback
 
 // sunrise / sunset (Open-Meteo, free)
 function loadSun(){if(LIVE.sun!==undefined)return;LIVE.sun=null;const c=cacheGet('yalla-sun',6*3600000);if(c&&c.day===new Date().toISOString().slice(0,10)){LIVE.sun=c;return}
@@ -569,7 +570,10 @@ V.ecard=__lazyView('ecard',()=>import('../views/ecard.js').then(m=>m.install_eca
 
 // money
 V.split=__lazyView('split',()=>import('../views/split.js').then(m=>m.install_split_1()));
-function splitCalc(){const T=+(document.getElementById('sp-total')||{}).value||0,n=Math.max(1,+(document.getElementById('sp-n')||{}).value||1),tp=+(document.getElementById('sp-tip')||{}).value||0;view.p.tot=T||'';view.p.n=n;view.p.tip=tp;const o=document.getElementById('sp-out');if(o)o.textContent=T?egp(Math.ceil(T*(1+tp/100)/n)):'—'}
+function splitCalc(){const rt=(document.getElementById('sp-total')||{}).value,rn=(document.getElementById('sp-n')||{}).value,T=+rt,n=+rn,tp=+(document.getElementById('sp-tip')||{}).value||0;view.p.tot=rt??'';view.p.n=rn??2;view.p.tip=tp;
+ // P2: a bill above 0 and a whole number of people (1–100); anything else shows why instead of a number
+ const badT=rt!==''&&rt!=null&&!(Number.isFinite(T)&&T>0),badN=!(Number.isInteger(n)&&n>=1&&n<=100);const o=document.getElementById('sp-out'),m=document.getElementById('sp-msg');
+ if(m)m.textContent=badT?t('sp9Total'):badN?t('sp9People'):'';if(o)o.textContent=(!badT&&!badN&&T>0)?egp(Math.ceil(T*(1+tp/100)/n)):'—'}
 install_budget_1();
 V.bargain=__lazyView('bargain',()=>import('../views/bargain.js').then(m=>m.install_bargain_1()));
 function bargainCalc(){const a=+(document.getElementById('bg-ask')||{}).value||0;view.p.ask=a||'';const o=document.getElementById('bg-open'),f=document.getElementById('bg-fair');if(!o)return;o.textContent=a?egp(Math.round(a*.5/5)*5):'—';f.textContent=a?egp(Math.round(a*.6/5)*5)+' – '+egp(Math.round(a*.75/5)*5):'—'}
@@ -629,7 +633,7 @@ document.addEventListener('click',e=>{const el=e.target.closest('[data-act]');if
  case 'xFav':{const k=d.id,i=S.favs.indexOf(k);i<0?S.favs.push(k):S.favs.splice(i,1);save();render();break}
  case 'xSharePlace':{const p=PLACES[d.id];if(!p)break;const txt=L(p)+' – '+L(p.desc)+(COORDS[d.id]?'\nhttps://maps.google.com/?q='+COORDS[d.id].join(','):'');if(navigator.share)navigator.share({title:L(p),text:txt,url:location.href.split(/[?#]/)[0]+'?go=place&id='+d.id}).catch(()=>{});else if(navigator.clipboard)navigator.clipboard.writeText(txt).then(()=>toast(t('copied')));break}
  case 'xDriver':{const p=PLACES[d.id];if(p)bigShow(p.ar+(p.area&&p.area.ar?'، '+p.area.ar:''),'من فضلك وصّلني هنا');break}
- case 'xHotelSave':withPos(pos=>{if(!pos){toast(t('nbNeedLoc'));return}S.hotelPos=[+pos[0].toFixed(5),+pos[1].toFixed(5)];save();toast(t('hlocSaved'));render()});break;
+ case 'xHotelSave':withPos(pos=>{if(!pos){toast(t('hl9NoFix'));return}S.hotelPos=[+pos[0].toFixed(5),+pos[1].toFixed(5)];save();toast(t('hlocSaved'));render()},true);break;
  case 'xNbRetry':LIVE.nb=null;render();break;
  case 'xNumSay':{const v=(document.getElementById('num-in')||{}).value;if(!v)break;const b=document.createElement('button');b.dataset.act='say';b.dataset.txt=eaDigits(v);b.style.display='none';document.body.appendChild(b);b.click();b.remove();break}
  case 'xWater':S.water=+d.m;LIVE.lastWater=Date.now();save();render();break;
@@ -774,9 +778,10 @@ function tipOfDay(){const all=[...tl('tipL'),...tl('csL'),...tl('mnL'),...tl('hl
 // handy tools
 function qiblaBearing(p){const r=x=>x*Math.PI/180,K=[21.4225,39.8262];const la=r(p[0]),lo=r(p[1]),kla=r(K[0]),klo=r(K[1]);const y=Math.sin(klo-lo),x=Math.cos(la)*Math.tan(kla)-Math.sin(la)*Math.cos(klo-lo);return (Math.atan2(y,x)*180/Math.PI+360)%360}
 V.qibla=__lazyView('qibla',()=>import('../views/qibla.js').then(m=>m.install_qibla_1()));
-function startCompass(){const b=qiblaBearing(LIVE.pos||[30.0444,31.2357]);const on=e=>{const h=e.webkitCompassHeading!=null?e.webkitCompassHeading:(e.absolute&&e.alpha!=null?360-e.alpha:null);const el=document.getElementById('qb-ar');if(h==null||!el)return;el.style.transform=`rotate(${b-h-90}deg)`};
+function startCompass(){const on=e=>{const b=qiblaBearing(LIVE.pos||[30.0444,31.2357]);   // P2: follows the location fix once it arrives
+const h=e.webkitCompassHeading!=null?e.webkitCompassHeading:(e.absolute&&e.alpha!=null?360-e.alpha:null);const el=document.getElementById('qb-ar');if(h==null||!el)return;el.style.transform=`rotate(${b-h-90}deg)`};
  const go2=()=>{window.addEventListener('deviceorientationabsolute',on);window.addEventListener('deviceorientation',on);setTimeout(()=>{const n=document.getElementById('qb-note');if(n&&!LIVE.qbSeen)n.textContent=t('qbNo')},3000)};
- window.addEventListener('deviceorientation',()=>LIVE.qbSeen=1,{once:true});withPos(()=>{});
+ window.addEventListener('deviceorientation',()=>LIVE.qbSeen=1,{once:true});withPos(()=>{if(view.name==='qibla')render()});
  if(window.DeviceOrientationEvent&&typeof DeviceOrientationEvent.requestPermission==='function')DeviceOrientationEvent.requestPermission().then(s=>s==='granted'?go2():toast(t('qbNo'))).catch(()=>toast(t('qbNo')));else go2()}
 const TM={};
 V.timer=__lazyView('timer',()=>import('../views/timer.js').then(m=>m.install_timer_1()));
@@ -1119,7 +1124,8 @@ function ensureLeaflet(){if(window.L)return Promise.resolve();if(_lfLoad)return 
 {const qp=new URLSearchParams(location.search),q=qp.get('go'),qi=qp.get('id');if(q&&S.onboarded){const okId=qi&&/^[a-z0-9_-]{1,30}$/.test(qi)?qi:null;if((q==='place'&&!(okId&&PLACES[okId]))||(q==='city'&&!(okId&&CITY_KEYS.includes(okId)))||!V[q]){view={name:'home',p:{}};stack=[]}else{view={name:q,p:okId?{id:okId}:{}};stack=[{name:'home',p:{}}]}}}
 
 // ---------------- iterations 20-21: converter input, toasts ----------------
-document.addEventListener('input',e=>{if(e.target.id!=='cv-amt')return;const a=Math.max(0,+e.target.value||0);view.p.amt=a;document.querySelectorAll('[data-cv]').forEach(el=>{const k=el.dataset.cv,v=a*RATES[k];el.textContent=(SYM[k]||'')+v.toLocaleString('en-US',{maximumFractionDigits:v<100?2:0})})});
+document.addEventListener('input',e=>{if(e.target.id!=='cv-amt')return;const a=Math.max(0,+e.target.value||0);view.p.amt=e.target.value===''?'':a;   // P2: 0 and empty stay as typed
+document.querySelectorAll('[data-cv]').forEach(el=>{const k=el.dataset.cv,v=a*RATES[k];el.textContent=(SYM[k]||'')+v.toLocaleString('en-US',{maximumFractionDigits:v<100?2:0})})});
 toast=function(msg){document.querySelectorAll('.toast').forEach(x=>x.remove());const d=document.createElement('div');d.className='toast';d.setAttribute('role','status');const ok=/^✓|✓$/.test(msg);d.innerHTML=`<span class="tsi">${ok?'✓':'i'}</span><span></span>`;d.lastChild.textContent=msg;document.body.appendChild(d);setTimeout(()=>d.classList.add('out'),2100);setTimeout(()=>d.remove(),2500)};
 
 // ---------------- iteration 25: best time to visit ----------------
@@ -1148,11 +1154,11 @@ render();
 window.YallaApp={render:()=>render(),save:()=>save(),state:()=>S,toast,t:(k,v)=>t(k,v),go:(n,p)=>go(n,p||{}),
  setGuides(list){if(Array.isArray(list)&&list.length){GUIDES.splice(0,GUIDES.length,...list);if(['guides','home'].includes(view.name))render()}},
  setPrayer(p){LIVE.prayer=p;if(view.name==='help')render()},setTemp(c,mx,mn){LIVE.temp=c;if(mx!=null){LIVE.max=mx;LIVE.min=mn}if(view.name==='home')render()},
- setRates(r){Object.keys(RATES).forEach(k=>{if(k!=='EGP'&&r[k])RATES[k]=r[k]})}};
+ setRates(r){let n=0;Object.keys(RATES).forEach(k=>{const v=r&&+r[k];if(k!=='EGP'&&Number.isFinite(v)&&v>0&&v>=RATE0[k]/20&&v<=RATE0[k]*20){RATES[k]=v;n++}});return n}};   // P2: only plausible rates
 window.addEventListener('beforeinstallprompt',e=>{e.preventDefault();window.__bip=e;if(view.name==='home')render()});
 window.addEventListener('yalla-cloud',()=>{if(['settings','guides','home','bookings','confirmed'].includes(view.name))render()});
 (function live(){const ck='yalla-rates';try{const c=JSON.parse(localStorage.getItem(ck)||'null');if(c&&c.r)YallaApp.setRates(c.r)}catch(_){}
- fetch('https://open.er-api.com/v6/latest/EGP').then(r=>r.json()).then(j=>{if(j&&j.rates){YallaApp.setRates(j.rates);try{localStorage.setItem(ck,JSON.stringify({r:j.rates,at:Date.now(),pub:(j.time_last_update_unix||0)*1000||null,next:(j.time_next_update_unix||0)*1000||null}))}catch(_){}}}).catch(()=>{});
+ fetch('https://open.er-api.com/v6/latest/EGP').then(r=>r.json()).then(j=>{if(j&&j.result!=='error'&&j.rates&&YallaApp.setRates(j.rates)>=10){try{localStorage.setItem(ck,JSON.stringify({r:j.rates,at:Date.now(),pub:(j.time_last_update_unix||0)*1000||null,next:(j.time_next_update_unix||0)*1000||null}))}catch(_){}}}).catch(()=>{});
  (()=>{const wk='yalla-wx';try{const c=JSON.parse(localStorage.getItem(wk)||'null');if(c&&Date.now()-c.at<30*60000)return Promise.resolve(c.j)}catch(_){}return fetch('https://api.open-meteo.com/v1/forecast?latitude=29.98&longitude=31.13&current=temperature_2m&daily=temperature_2m_max,temperature_2m_min&forecast_days=1&timezone=Africa%2FCairo').then(r=>{if(!r.ok)throw 0;return r.json()}).then(j=>{try{localStorage.setItem(wk,JSON.stringify({at:Date.now(),j}))}catch(_){}return j})})().then(j=>{const v=j&&j.current&&j.current.temperature_2m,d=j&&j.daily;if(typeof v==='number')YallaApp.setTemp(Math.round(v),d&&d.temperature_2m_max?Math.round(d.temperature_2m_max[0]):null,d&&d.temperature_2m_min?Math.round(d.temperature_2m_min[0]):null)}).catch(()=>{})})();
 (function(){const ck='yalla-prayer',dt=new Date().toISOString().slice(0,10);try{const c=JSON.parse(localStorage.getItem(ck)||'null');if(c&&c.d===dt){YallaApp.setPrayer(c.p);return}}catch(_){}fetch('https://api.aladhan.com/v1/timingsByCity?city=Cairo&country=Egypt&method=5').then(r=>r.json()).then(j=>{const tm=j&&j.data&&j.data.timings;if(!tm)return;const p={};['Fajr','Dhuhr','Asr','Maghrib','Isha'].forEach(k=>p[k]=String(tm[k]).slice(0,5));YallaApp.setPrayer(p);try{localStorage.setItem(ck,JSON.stringify({d:dt,p}))}catch(_){}}).catch(()=>{})})();
 if('serviceWorker' in navigator&&window.isSecureContext&&!window.Capacitor)navigator.serviceWorker.register('sw.js').then(r=>{if(!r)window.__swFail=1},()=>{window.__swFail=1});
