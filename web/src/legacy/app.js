@@ -737,21 +737,38 @@ const planCode=()=>S.itin.map(day=>day.filter(x=>PLACES[x.id]).map(x=>x.id+'@'+S
 const TRIPS_MAX=50;
 const tripDoc=()=>({itin:JSON.parse(JSON.stringify(S.itin)),dayNames:{...(S.dayNames||{})},journal:{...(S.journal||{})}});
 function loadDoc(x){S.itin=JSON.parse(JSON.stringify(x.itin&&x.itin.length?x.itin:[[]]));S.dayNames={...(x.dayNames||{})};S.journal={...(x.journal||{})}}
+// retest H4: a trip counts as content if it has stops, day labels or notes
+const docHas=x=>!!x&&((x.itin||[]).some(d=>d&&d.length)||Object.values(x.dayNames||{}).some(v=>String(v||'').trim())||Object.values(x.journal||{}).some(v=>v&&(typeof v!=='object'||Object.values(v).some(Boolean))));
+// a change that could not be stored is never announced as saved: the screen says it is kept only until Yalla closes
+const saved=(okKey,p)=>{const ok=save();toast(ok?t(okKey,p):t('tr9MemOnly'));return ok};
 const sameDoc=(a,b)=>JSON.stringify([a.itin,a.dayNames||{},a.journal||{}])===JSON.stringify([b.itin,b.dayNames||{},b.journal||{}]);
-function keepActive(label){const cur=tripDoc();if(!cur.itin.some(d=>d.length)&&!Object.values(cur.journal).some(Boolean))return null;if(S.trips.some(x=>sameDoc(x,cur)))return null;if(S.trips.length>=TRIPS_MAX)return 'full';S.trips.unshift({name:label,...cur,at:Date.now(),auto:1});return 'kept'}
+function keepActive(label){const cur=tripDoc();if(!docHas(cur))return null;if(S.trips.some(x=>sameDoc(x,cur)))return null;if(S.trips.length>=TRIPS_MAX)return 'full';S.trips.unshift({name:label,...cur,at:Date.now(),auto:1});return 'kept'}
 function shiftMeta(from,by){['dayNames','journal'].forEach(k=>{const o=S[k]||{},n={};Object.keys(o).forEach(i=>{const j=+i;n[j>=from?j+by:j]=o[i]});S[k]=n})}
 /* H2: a report reference that will not collide with another visitor's (case_no is unique in the database). */
 function reportRef(){const a='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';const v=new Uint8Array(8);(crypto.getRandomValues?crypto.getRandomValues(v):v.forEach((_,i)=>v[i]=Math.random()*256));let s='';v.forEach(x=>s+=a[x%a.length]);return 'TM-'+s.slice(0,4)+'-'+s.slice(4)}
-const SHARE_DEFAULT='https://tamerrrabee-sketch.github.io/yalla-app/';
-function shareOrigin(){const c=(window.YALLA_CONFIG||{}).shareOrigin;const ok=u=>{try{const x=new URL(u);return x.protocol==='https:'&&!x.username&&!x.password}catch(_){return false}};
- if(c&&ok(c))return c.endsWith('/')?c:c+'/';if(location.protocol==='https:'&&ok(location.origin+location.pathname))return location.origin+location.pathname;return SHARE_DEFAULT}
-const planLink=()=>shareOrigin()+'#plan='+encodeURIComponent(planCode());
-function parsePlan(c){try{const days=decodeURIComponent(c).split(';').slice(0,30).map(d=>d?d.split(',').map(x=>{const [id,tm]=x.split('@');return PLACES[id]&&/^\d{4}$/.test(tm)?{id,time:tm.slice(0,2)+':'+tm.slice(2)}:null}).filter(Boolean):[]);return days.some(d=>d.length)?days:null}catch(_){return null}}
+// retest H7: the share base must be a canonical, externally reachable HTTPS address. Configured: YALLA_CONFIG.shareOrigin
+// (config.js). Otherwise the page itself, if public HTTPS. Local, private-network and native (Capacitor localhost)
+// origins, bases with a query/fragment/credentials, and an invalid configured value give null: sharing then says it is
+// not set up instead of producing a link another phone cannot open.
+const MAXDAYS=30;   // the most days a plan link carries; longer plans are refused before sharing, never cut
+function publicHttps(u){try{const x=new URL(u);if(x.protocol!=='https:'||x.username||x.password||x.search||x.hash)return null;const h=x.hostname.replace(/^\[|\]$/g,'');
+ if(h==='localhost'||h.endsWith('.localhost')||h.endsWith('.local')||h==='::1'||/^127\./.test(h)||/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.)/.test(h)||!h.includes('.'))return null;return x}catch(_){return null}}
+function shareOrigin(){const c=(window.YALLA_CONFIG||{}).shareOrigin;
+ if(c!=null){const x=publicHttps(String(c));return x?x.origin+(x.pathname.endsWith('/')?x.pathname:x.pathname+'/'):null}   // configured: use it or nothing
+ if(window.Capacitor)return null;const x=publicHttps(location.href.split('#')[0].split('?')[0]);return x?x.origin+x.pathname.replace(/[^/]*$/,''):null}
+const shareBlock=()=>!planCode().replace(/[;,]/g,'')?'qr9Empty':S.itin.length>MAXDAYS?'qr9TooManyDays':!shareOrigin()?'qr9NoBase':null;
+const planLink=()=>{const o=shareOrigin();return o?o+'#plan='+encodeURIComponent(planCode()):null};
+// retest H7: a link either round-trips exactly or says what it could not carry: more than MAXDAYS days is refused
+// (never cut to 30), and stops this version cannot read are counted and shown in the preview.
+function parsePlan(c){try{const raw=decodeURIComponent(c).split(';');if(raw.length>MAXDAYS)return 'too_long';let dropped=0;
+ const days=raw.map(d=>d?d.split(',').map(x=>{const [id,tm]=x.split('@');if(PLACES[id]&&/^([01]\d|2[0-3])[0-5]\d$/.test(tm||''))return {id,time:tm.slice(0,2)+':'+tm.slice(2)};dropped++;return null}).filter(Boolean):[]);
+ if(!days.some(d=>d.length))return null;days.dropped=dropped;return days}catch(_){return null}}
 // Phase 16: personal "fill my passport" link (#fill-passport or #fill-passport=<name>): opens City stamps with a
 // confirmation; nothing changes until the visitor taps Fill. Everything stays on this phone.
 if(location.hash.startsWith('#fill-passport')){const q=new URLSearchParams(location.hash.slice(1).replace(/^fill-passport=?/,'n=')),nm=(q.get('n')||'').replace(/[<>]/g,'').slice(0,40),pick=(v,ok)=>ok.includes(v)?v:undefined,pr={nationality:/^[A-Z]{2}$/.test(q.get('nat')||'')?q.get('nat'):undefined,purpose:pick(q.get('pur'),['ancient','sea','medical','study','business','family']),who:pick(q.get('who'),['solo','couple','family','group']),budget:pick(q.get('bud'),['low','mid','high']),interests:q.get('int')?q.get('int').split(',').filter(x=>['history','food','markets','nile','nature','shopping'].includes(x)):undefined,days:+q.get('days')>=1&&+q.get('days')<=60?+q.get('days'):undefined,arrive:/^\d{4}-\d{2}-\d{2}$/.test(q.get('arr')||'')?q.get('arr'):undefined,access:q.has('acc')?q.get('acc')==='1':undefined};Object.keys(pr).forEach(k=>pr[k]===undefined&&delete pr[k]);history.replaceState(null,'',location.pathname+location.search);S.onboarded=true;stack=[{name:'home',p:{}}];view={name:'citypass',p:{fill:1,fillName:nm,fillProfile:pr}}}
 /* H4: a shared plan link opens a visible preview (fresh tab or the tab already open). Nothing changes until the visitor chooses. */
 function takePlanHash(atStart){if(!location.hash.startsWith('#plan='))return false;const p=parsePlan(location.hash.slice(6));history.replaceState(null,'',location.pathname+location.search);
+ if(p==='too_long'){toast(t('tr9LinkTooLong',{n:MAXDAYS}));return false}
  if(!p){if(!atStart)toast(t('tr9BadLink'));return false}LIVE.shared=p;if(!S.onboarded)return true;if(atStart){stack=[{name:'home',p:{}}];view={name:'importplan',p:{}}}else go('importplan',{});return true}
 if(typeof window!=='undefined')window.addEventListener('hashchange',()=>{if(takePlanHash(false))render()});
 V.planqr=__lazyView('planqr',()=>import('../views/planqr.js').then(m=>m.install_planqr_1()));
@@ -838,29 +855,29 @@ if('serviceWorker' in navigator&&navigator.serviceWorker.controller){navigator.s
 
 // actions
 document.addEventListener('click',e=>{const el=e.target.closest('[data-act]');if(!el)return;const a=el.dataset.act;
- if(['rm','mv','addAct','addPlan','resetItin','addToTrip','xSort','xClear','xDup','xMoveNext','xPlan','xTripOpen','xUseShared','addDay'].includes(a))LIVE.undo=JSON.stringify(S.itin);
+ if(['rm','mv','addAct','addPlan','resetItin','addToTrip','xSort','xClear','xDup','xMoveNext','xPlan','xTripOpen','xUseShared','addDay'].includes(a))LIVE.undo=JSON.stringify(tripDoc());   // retest: the whole trip (stops, day labels, notes)
  if(S.haptic){try{navigator.vibrate&&navigator.vibrate(8)}catch(_){}}},true);
 document.addEventListener('click',e=>{const el=e.target.closest('[data-act]');if(!el)return;const a=el.dataset.act,d=el.dataset;if(a[0]!=='x')return;
  switch(a){
  case 'xExp':view.p[d.k]=!view.p[d.k];render();break;
- case 'xUndo':if(LIVE.undo){S.itin=JSON.parse(LIVE.undo);LIVE.undo=null;save();toast(t('undone'));render()}break;
+ case 'xUndo':if(LIVE.undo){const u=JSON.parse(LIVE.undo);loadDoc(Array.isArray(u)?{itin:u,dayNames:S.dayNames,journal:S.journal}:u);LIVE.undo=null;saved('undone');render()}break;
  case 'xMoveNext':{const di=+d.d,ii=+d.i,it=(S.itin[di]||[])[ii];if(!it)break;if(di+1>=S.itin.length)S.itin.push([]);S.itin[di].splice(ii,1);S.itin[di+1].push(it);save();toast(t('moved',{n:di+2}));render();break}
  case 'xMapDay':view.p.day=+d.d;render();break;
- case 'xShareLink':{if(!planCode().replace(/[;,]/g,'')){toast(t('qr9Empty'));break}const u=planLink();
+ case 'xShareLink':{const blk=shareBlock();if(blk){toast(t(blk,{n:MAXDAYS}));break}const u=planLink();
  const copy=()=>navigator.clipboard&&navigator.clipboard.writeText?navigator.clipboard.writeText(u).then(()=>toast(t('linkCopied')),()=>toast(t('qr9CopyFail'))):toast(t('qr9CopyFail'));
  if(d.mode!=='copy'&&navigator.share)navigator.share({title:'Yalla',text:t('shareHead'),url:u}).catch(e=>{if(!e||e.name!=='AbortError')copy()});else copy();break}
  case 'xUseShared':if(LIVE.shared)go('importplan',{});break;
  case 'xDropShared':LIVE.shared=null;if(view.name==='importplan'){stack=[];view={name:'home',p:{}}}render();break;
- case 'xTripSave':{if(S.trips.length>=TRIPS_MAX){toast(t('tr9Full'));break}const n=((document.getElementById('trip-name')||{}).value||'').trim().slice(0,40)||t('tripsT')+' '+(S.trips.length+1);S.trips.unshift({name:n,...tripDoc(),at:Date.now()});save();toast(t('tripSaved'));render();break}
+ case 'xTripSave':{if(S.trips.length>=TRIPS_MAX){toast(t('tr9Full'));break}const n=((document.getElementById('trip-name')||{}).value||'').trim().slice(0,40)||t('tripsT')+' '+(S.trips.length+1);S.trips.unshift({name:n,...tripDoc(),at:Date.now()});saved('tripSaved');render();break}
  case 'xTripOpen':{const x=S.trips[+d.i];if(!x)break;const prev=tripDoc(),k=keepActive(t('tr9Before',{d:dshort(new Date())}));if(k==='full'){toast(t('tr9FullOpen'));break}
-  LIVE.undoDoc={doc:prev,auto:k==='kept'};loadDoc(x);LIVE.undo=null;save();stack=[];view={name:'trip',p:{}};render();if(k==='kept')toast(t('tr9KeptPrev'));break}
- case 'xTripDel':{const i=+d.i,x=S.trips[i];if(!x)break;S.trips.splice(i,1);S.tripsBin.unshift({...x,deletedAt:Date.now()});save();toast(t('tr9MovedBin'));render();break}
- case 'xTripRestore':{const i=+d.i,x=S.tripsBin[i];if(!x)break;if(S.trips.length>=TRIPS_MAX){toast(t('tr9Full'));break}S.tripsBin.splice(i,1);delete x.deletedAt;S.trips.unshift(x);save();toast(t('tr9Restored'));render();break}
+  LIVE.undoDoc={doc:prev,auto:k==='kept'};loadDoc(x);LIVE.undo=null;const ok=save();stack=[];view={name:'trip',p:{}};render();if(!ok)toast(t('tr9MemOnly'));else if(k==='kept')toast(t('tr9KeptPrev'));break}
+ case 'xTripDel':{const i=+d.i,x=S.trips[i];if(!x)break;S.trips.splice(i,1);S.tripsBin.unshift({...x,deletedAt:Date.now()});saved('tr9MovedBin');render();break}
+ case 'xTripRestore':{const i=+d.i,x=S.tripsBin[i];if(!x)break;if(S.trips.length>=TRIPS_MAX){toast(t('tr9Full'));break}S.tripsBin.splice(i,1);delete x.deletedAt;S.trips.unshift(x);saved('tr9Restored');render();break}
  case 'xTripPurge':{const i=+d.i;if(view.p.purge!==i){view.p.purge=i;render();break}S.tripsBin.splice(i,1);view.p.purge=null;save();render();break}
- case 'xImpNew':{if(!LIVE.shared)break;if(S.trips.length>=TRIPS_MAX){toast(t('tr9Full'));break}S.trips.unshift({name:t('tr9Shared',{d:dshort(new Date())}),itin:LIVE.shared,dayNames:{},journal:{},at:Date.now()});LIVE.shared=null;save();toast(t('tr9ImpSaved'));stack=[{name:'home',p:{}}];view={name:'trips',p:{}};render();break}
- case 'xImpReplace':{if(!LIVE.shared)break;if(!view.p.confirm&&S.itin.some(x=>x.length)){view.p.confirm=1;render();break}const prev=tripDoc(),k=keepActive(t('tr9BeforeImport',{d:dshort(new Date())}));if(k==='full'){toast(t('tr9FullOpen'));break}
-  LIVE.undoDoc={doc:prev,auto:k==='kept'};loadDoc({itin:LIVE.shared});LIVE.shared=null;LIVE.undo=null;save();stack=[{name:'home',p:{}}];view={name:'trip',p:{}};render();toast(t('tr9Replaced'));break}
- case 'xUndoDoc':{const u=LIVE.undoDoc;if(!u)break;if(u.auto){const j=S.trips.findIndex(x=>x.auto&&sameDoc(x,u.doc));if(j>=0)S.trips.splice(j,1)}loadDoc(u.doc);LIVE.undoDoc=null;save();toast(t('undone'));render();break}
+ case 'xImpNew':{if(!LIVE.shared)break;if(S.trips.length>=TRIPS_MAX){toast(t('tr9Full'));break}S.trips.unshift({name:t('tr9Shared',{d:dshort(new Date())}),itin:LIVE.shared,dayNames:{},journal:{},at:Date.now()});LIVE.shared=null;saved('tr9ImpSaved');stack=[{name:'home',p:{}}];view={name:'trips',p:{}};render();break}
+ case 'xImpReplace':{if(!LIVE.shared)break;if(!view.p.confirm&&docHas(tripDoc())){view.p.confirm=1;render();break}const prev=tripDoc(),k=keepActive(t('tr9BeforeImport',{d:dshort(new Date())}));if(k==='full'){toast(t('tr9FullOpen'));break}
+  LIVE.undoDoc={doc:prev,auto:k==='kept'};loadDoc({itin:LIVE.shared});LIVE.shared=null;LIVE.undo=null;const ok=save();stack=[{name:'home',p:{}}];view={name:'trip',p:{}};render();toast(ok?t('tr9Replaced'):t('tr9MemOnly'));break}
+ case 'xUndoDoc':{const u=LIVE.undoDoc;if(!u)break;if(u.auto){const j=S.trips.findIndex(x=>x.auto&&sameDoc(x,u.doc));if(j>=0)S.trips.splice(j,1)}loadDoc(u.doc);LIVE.undoDoc=null;saved('undone');render();break}
  case 'xSaveRetry':toast(save()?t('tr9SaveOk'):t('tr9SaveFail'));break;
 
 
@@ -1164,7 +1181,7 @@ function tripCountdown(){const P=S.profile;if(!P.arrive)return '';const n=Math.c
 window.addEventListener('offline',()=>toast(t('offline')));
 takePlanHash(true);   // H4: after all place data is ready (parsePlan needs PLACES)
 render();
-window.YallaApp={render:()=>render(),save:()=>save(),state:()=>S,toast,t:(k,v)=>t(k,v),go:(n,p)=>go(n,p||{}),
+window.YallaApp={shareOrigin:()=>shareOrigin(),parsePlan:c=>parsePlan(c),render:()=>render(),save:()=>save(),state:()=>S,toast,t:(k,v)=>t(k,v),go:(n,p)=>go(n,p||{}),
  setGuides(list){if(Array.isArray(list)&&list.length){GUIDES.splice(0,GUIDES.length,...list);if(['guides','home'].includes(view.name))render()}},
  setPrayer(p){LIVE.prayer=p;if(view.name==='help')render()},setTemp(c,mx,mn){LIVE.temp=c;if(mx!=null){LIVE.max=mx;LIVE.min=mn}if(view.name==='home')render()},
  setRates(r){let n=0;Object.keys(RATES).forEach(k=>{const v=r&&+r[k];if(k!=='EGP'&&Number.isFinite(v)&&v>0&&v>=RATE0[k]/20&&v<=RATE0[k]*20){RATES[k]=v;n++}});return n}};   // P2: only plausible rates
@@ -1183,6 +1200,7 @@ document.addEventListener('change',e=>{if(e.target&&/^md-/.test(e.target.id)){S.
 if(typeof window!=='undefined')window.addEventListener('online',()=>{if(S.langPref&&S.langPref!==S.lang)setLang(S.langPref)});
 loadTripData();
 window.dispatchEvent(new Event('yalla-app-ready'));
+export { docHas, shareBlock, MAXDAYS };
 export { TRIPS_MAX, shareOrigin, planCode, CITYPASS, cairoToUtc, dlFile, toast, go, tripIcs9, ask8Bar, safetyHow, src8, ratesInfo, fmtWhen8, CITY_IMG, CITY_KEYS, COORDS, ECAR, FAIR, FOOD, GAR, GG, GUIDES, HOSP, L, LANGS, LIVE, LOCALE, LOGO, LSHORT, NAT, NOTES, NUMS, PHOTOS, PHR, PHRASES, PLACES, PLANS, RATES, RIDES, S, SEARCH_TOOLS, SIGHTS, SIGNS, STAYS, SYM, T3, TM, TZS, UCONV, V, _vBefore, _vBig, _vBudget, _vData, _vDisp, _vPack, _vPlace, _vRam, acctCard, appendMain, badges, bullets, canCancel, cityOf, cityWx, codeOf, conv, daysToRamadan, demoTag, distKm, dshort, eaDigits, egp, embRow, emc, esc, fileSize, fmtWhen, gGuide, goldCard, heroV9, hm, homeExtras, homeExtras2, homeExtras3, homeV9, ic, installCard, isOpen, kmBetween, legChip, loadEmb, loadHijri, loadNearby, loadSun, minWhen, nearRail, nowCard, openBadge, pCard, plRow, placeChips, placeMore, planLink, plansV9, prBar, profHero, prog, qiblaBearing, recentToolsRow, render, save, searchResults, seasonCard, spCta, stLabel, steps, storiesV10, sugRail, sunCard, t, thumbBg, tickerV12, tl, todayCard2, toolsMore, toolsV6, topbar, tripClosed, tripDate, tripExtras, tripHeroV10, tripHijri, trustV9, view, wxIcon };
 // Lazy screens (Phase 3 step 6, generated by tools/split_web_views.mjs). __lazyAll is declared before the first stub.
 // H6: a screen file that fails to load (offline, or an older page after an update) leaves Loading for a retry/reload state.

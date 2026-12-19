@@ -2,7 +2,7 @@
    the plan (place ids and times only) goes into the QR or a link only after the visitor taps "Show QR code".
    Works offline. */
 import qrcode from 'qrcode-generator';
-import { V, ic, planCode, planLink, t, topbar, view } from '../legacy/app.js';
+import { MAXDAYS, V, ic, planLink, shareBlock, t, topbar, view } from '../legacy/app.js';
 
 export function qrSvg(text) {
   const q = qrcode(0, 'M'); q.addData(text, 'Byte'); q.make();   // margin is in px: 16 = the 4-module quiet zone scanners need
@@ -11,8 +11,8 @@ export function qrSvg(text) {
 
 export function install_planqr_1() {
   V.planqr = () => {
-    const empty = !planCode().replace(/[;,]/g, '');
-    const shown = !!view.p.show && !empty;
+    const blk = shareBlock(), empty = blk === 'qr9Empty';   // retest: too many days / no usable share address are said up front
+    const shown = !!view.p.show && !blk;
     let qr = '';
     if (shown) {
       try { qr = `<div class="qr9" role="img" aria-label="${t('qr9Alt')}">${qrSvg(planLink())}</div>`; }
@@ -20,10 +20,10 @@ export function install_planqr_1() {
     }
     return topbar(t('qrT')) + `<main class="stack qr9m">
 <p class="small">${t('qr9What')}</p><p class="xs muted">${t('tr9Template')}</p>
-${empty ? `<p class="note8" role="note">${ic('guide', 'currentColor', 20)}<span>${t('qr9Empty')}</span></p>`
+${blk ? `<p class="note8" role="note">${ic('guide', 'currentColor', 20)}<span>${t(blk, { n: MAXDAYS })}</span></p>`
   : shown ? `${qr}<p class="small muted">${t('qrD')}</p>`
   : `<button class="btn" data-act="xQrShow">${ic('share', '#fff', 16)} ${t('qr9Show')}</button><p class="xs muted">${t('qr9Private')}</p>`}
-${empty ? '' : `<div class="row wrap" style="gap:8px;justify-content:center"><button class="btn sec" data-act="xShareLink">${t('shareLink')}</button><button class="btn sec" data-act="xShareLink" data-mode="copy">${t('qr9Copy')}</button></div>`}
+${blk ? '' : `<div class="row wrap" style="gap:8px;justify-content:center"><button class="btn sec" data-act="xShareLink">${t('shareLink')}</button><button class="btn sec" data-act="xShareLink" data-mode="copy">${t('qr9Copy')}</button></div>`}
 </main>`;
   };
 }

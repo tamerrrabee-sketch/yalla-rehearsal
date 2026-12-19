@@ -60,6 +60,10 @@ async def main():
         check(r[0] == 3, f'three days after duplicate ({r[0]})')
         check(r[1].get('0') == 'Giza day' and r[1].get('1') == 'Giza day' and r[1].get('2') == 'Market night', f'day names follow their days {r[1]}')
         check(r[2].get('0') == 'Hot but amazing' and not r[2].get('1') and r[2].get('2') == 'Bought a lamp', f'notes stay on their days {r[2]}')
+        # retest: Undo of the duplicate restores the whole trip (stops, day names, notes), not only the stops
+        await act(pg, '[data-act=xUndo]')
+        r = await S(pg, "[S.itin.length,S.dayNames,S.journal]")
+        check(r[0] == 2 and r[1] == {'0': 'Giza day', '1': 'Market night'} and r[2] == {'0': 'Hot but amazing', '1': 'Bought a lamp'}, f'undo restores names and notes with the days {r}')
         await ctx.close()
         # 4 A -> B -> A
         B = [[{'id': 'karnak', 'time': '07:00'}]]
@@ -109,13 +113,31 @@ async def main():
         ctx, pg = await page(b)
         await pg.evaluate("(()=>{window.__realSet=Storage.prototype.setItem;Storage.prototype.setItem=function(){throw new DOMException('full','QuotaExceededError')}})()")
         await pg.evaluate("YallaApp.go('trips',{})"); await pg.wait_for_timeout(600)
+        await pg.evaluate("window.__toasts=[];new MutationObserver(m=>m.forEach(x=>x.addedNodes.forEach(n=>{if(n.nodeType===1&&/toast/.test(n.className))__toasts.push(n.textContent)}))).observe(document.body,{childList:true,subtree:true})")
         await pg.fill('#trip-name', 'Quota trip'); await act(pg, '[data-act=xTripSave]')
         check(await pg.evaluate("!!document.getElementById('save9') && document.getElementById('save9').innerText.includes('could not save')"), 'save failure shown')
+        tt = ' | '.join(await pg.evaluate("__toasts"))
+        check('NOT saved' in tt and 'Plan saved' not in tt and 'Trip saved' not in tt, f'no success message when storage refuses ({tt!r})')
         check(await S(pg, "S.trips.some(x=>x.name==='Quota trip')"), 'trip kept in memory')
         await pg.evaluate("(()=>{Storage.prototype.setItem=window.__realSet})()")
         await act(pg, '#save9 [data-act=xSaveRetry]')
         check(await pg.evaluate("!document.getElementById('save9')") and 'Quota trip' in await pg.evaluate("localStorage.getItem('yalla-demo-v1')"), 'retry saves and clears the alert')
-        await ctx.close(); await b.close()
+        await ctx.close()
+        # 7 (retest) a labels-only / notes-only trip is content: switching keeps a saved copy (survives reload); import asks first
+        for meta, key in (("dayNames:{0:'Arrival day'},", 'dayNames'), ("journal:{0:'Hotel is near the bridge'},", 'journal')):
+            ctx, pg = await page(b, [[]], meta + "trips:[{name:'Trip B',itin:%s,dayNames:{},journal:{},at:1}]," % json.dumps([[{'id': 'karnak', 'time': '07:00'}]]))
+            await pg.evaluate("YallaApp.go('trips',{})"); await pg.wait_for_timeout(600)
+            await act(pg, '[data-act=xTripOpen][data-i="0"]')
+            await pg.reload(); await pg.wait_for_timeout(1500)
+            kept = await S(pg, f"S.trips.filter(x=>x.auto&&Object.values(x.{key}||{{}}).some(Boolean)).length")
+            check(kept == 1, f'{key}-only trip kept as a saved copy across reload when switching ({kept})')
+            await ctx.close()
+            ctx, pg = await page(b, [[]], meta)
+            await pg.evaluate("location.hash='#plan=karnak%400700'"); await pg.wait_for_timeout(900)
+            await act(pg, '[data-act=xImpReplace]')
+            check(await S(pg, f"Object.values(S.{key}||{{}}).some(Boolean)") and await pg.evaluate("!!document.querySelector('[role=alert]')"), f'{key}-only trip: replacing asks first')
+            await ctx.close()
+        await b.close()
     if FAILS:
         print('H4 CHECK FAILED:'); [print(' -', f) for f in FAILS]; sys.exit(1)
     print('H4 checks OK (no eviction, recoverable delete, day names/notes stay with days and trips, import preview same/fresh tab, safe default, confirmed replace + undo, storage failure shown + retry)')

@@ -25,7 +25,7 @@ async def setup(b, itin, offline_after_load=False):
     return ctx, pg, ext
 async def decode(pg):
     el = pg.locator('.qr9 svg')
-    png = await el.screenshot(); open('/tmp/p9/h7last.png','wb').write(png)
+    png = await el.screenshot()   # decoded from memory; nothing is written to disk (clean CI runners have no /tmp/p9)
     img = cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_GRAYSCALE)
     img = cv2.copyMakeBorder(img, 60, 60, 60, 60, cv2.BORDER_CONSTANT, value=255)
     for det in (cv2.QRCodeDetectorAruco(), cv2.QRCodeDetector()):   # Aruco reads dense codes the classic detector misses
