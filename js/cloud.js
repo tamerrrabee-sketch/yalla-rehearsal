@@ -225,11 +225,13 @@ else {
     const b = r.booking ? S0().bookings.find(x => x.id === r.booking) : null;
     const bookingId = b && b.cloudId && (!b.cloudOwner || b.cloudOwner === user.id) ? b.cloudId : null;
     const { data, error } = await sb.from('reports').insert({ case_no: r.id, type: r.type, details: r.text || '', booking_id: bookingId })
-      .select('case_no,created_at').single();
-    if (!error && data && data.case_no === r.id) return { ok: true, at: data.created_at };
+      .select('case_no,created_at,type,details').single();
+    if (!error && data && data.case_no === r.id) return { ok: true, at: data.created_at, stored: { type: data.type || r.type, text: data.details ?? (r.text || '') } };
     if (error && error.code === '23505') {
-      const q = await sb.from('reports').select('case_no,created_at').eq('case_no', r.id).maybeSingle();
-      if (!q.error && q.data) return { ok: true, at: q.data.created_at };
+      // the same reference is already stored (an earlier answer was lost): the receipt is for what is STORED, not for
+      // whatever the screen holds now
+      const q = await sb.from('reports').select('case_no,created_at,type,details').eq('case_no', r.id).maybeSingle();
+      if (!q.error && q.data) return { ok: true, at: q.data.created_at, stored: { type: q.data.type, text: q.data.details ?? '' } };
     }
     return { ok: false, code: error && /row-level security|permission denied/i.test(error.message || '') ? 'rejected' : 'unknown' };
   });

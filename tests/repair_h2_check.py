@@ -114,10 +114,59 @@ async def main():
         check('not connected' in t and 'Report received' not in t, 'not connected: nothing sent')
         await shot(pg, 'h2-6-not-connected')
         check(not [u for u in leaks if 'supabase' in u or 'fixture.invalid' in u], f'database requests left the browser {leaks}')   # public info APIs are blocked, not counted
+        await ctx.close()
+        # 9–14 (retest) uncertain report continuity and content truth
+        async def reopen(pg):   # the normal way back: My bookings -> Report on the same booking
+            await pg.evaluate("YallaApp.go('bookings')"); await pg.wait_for_timeout(600)
+            await pg.click('[data-act=go][data-v=report][data-id=bk1]'); await pg.wait_for_timeout(700)
+        refs = lambda pg: pg.evaluate("__fake.rows.reports.map(r=>r.case_no)")
+        for how in ('leave', 'reload'):
+            ctx, pg, leaks = await page(b)
+            await open_report(pg); await pg.fill('#r-txt', 'Driver asked for double')
+            await pg.evaluate("__fake.mode='lost'"); await click(pg, '[data-act=sendReport]'); await pg.wait_for_timeout(600)
+            ref = await pg.evaluate("YallaApp.state().reports[0].id")
+            if how == 'reload': await pg.reload(); await pg.wait_for_timeout(1500)
+            await reopen(pg)
+            t = await body(pg)
+            check(ref in t and 'Report not sent' in t and await pg.input_value('#r-txt') == 'Driver asked for double', f'[{how}] reopening shows the same report, text and reference ({t[:120]!r})')
+            await pg.evaluate("__fake.mode='ok'"); await click(pg, '[data-act=sendReport]'); await pg.wait_for_timeout(700)
+            check('Report received' in await body(pg) and await refs(pg) == [ref], f'[{how}] retry reconciles to one stored case {await refs(pg)}')
+            # a received case reopens its receipt; another problem is a separate new report
+            await reopen(pg)
+            t = await body(pg)
+            check('Report received' in t and ref in t, f'[{how}] a received case reopens its receipt')
+            await ctx.close()
+        # edited retry after a lost answer: never a receipt for text the server does not hold
+        ctx, pg, leaks = await page(b)
+        await open_report(pg); await pg.fill('#r-txt', 'Version A')
+        await pg.evaluate("__fake.mode='lost'"); await click(pg, '[data-act=sendReport]'); await pg.wait_for_timeout(600)
+        ro = await pg.evaluate("document.getElementById('r-txt').readOnly")
+        await pg.evaluate("(()=>{const t=document.getElementById('r-txt');t.value='Version B';t.dispatchEvent(new Event('input',{bubbles:true}))})()")
+        await pg.evaluate("__fake.mode='ok'"); await click(pg, '[data-act=sendReport]'); await pg.wait_for_timeout(700)
+        shown = await pg.evaluate("(document.querySelector('[data-stored]')||{}).textContent||''")
+        stored = await pg.evaluate("__fake.rows.reports.map(r=>r.details)")
+        check(ro, 'an uncertain report is locked (retried exactly as first sent)')
+        check(stored == ['Version A'] and shown == 'Version A' and 'Version B' not in await body(pg), f'receipt shows what the server stored (stored={stored}, shown={shown!r})')
+        await click(pg, '[data-act=rpNew]')
+        check(await pg.evaluate("!!document.getElementById('r-txt') && !document.getElementById('r-txt').readOnly") and 'Report received' not in await body(pg), 'Report another problem opens a fresh form')
+        await ctx.close()
+        # definitely not sent (offline): edits are allowed and the edited text is what gets stored
+        ctx, pg, leaks = await page(b)
+        await open_report(pg); await pg.fill('#r-txt', 'First draft')
+        await pg.context.set_offline(True); await click(pg, '[data-act=sendReport]'); await pg.wait_for_timeout(500); await pg.context.set_offline(False)
+        await pg.fill('#r-txt', 'Better draft'); await pg.evaluate("__fake.mode='ok'"); await click(pg, '[data-act=sendReport]'); await pg.wait_for_timeout(700)
+        check(await pg.evaluate("__fake.rows.reports.map(r=>r.details)") == ['Better draft'], 'offline (never sent): the edited text is sent')
+        await ctx.close()
+        # storage refuses: the reference cannot be kept, so nothing is sent
+        ctx, pg, leaks = await page(b)
+        await open_report(pg); await pg.fill('#r-txt', 'x')
+        await pg.evaluate("(()=>{const o=Storage.prototype.setItem;Storage.prototype.setItem=function(k,v){if(k==='yalla-demo-v1')throw new DOMException('full','QuotaExceededError');return o.call(this,k,v)}})()")
+        await click(pg, '[data-act=sendReport]'); await pg.wait_for_timeout(600)
+        check(not await pg.evaluate("__fake.rows.reports.length") and 'could not save' in await body(pg), 'storage refused: not sent, said so')
         await ctx.close(); await b.close()
     if FAILS:
         print('H2 CHECK FAILED:'); [print(' -', f) for f in FAILS]; sys.exit(1)
-    print('H2 checks OK (draft kept on reason change and redraw, offline, failure + same-reference retry, lost answer stored once, pending, other account, refused, not connected, no photo, booking untouched)')
+    print('H2 checks OK (draft kept, offline, failure + same-reference retry, lost answer stored once, pending, other account, refused, not connected, no photo, booking untouched; retest: reopen and reload resume one case, receipt reopens, uncertain report locked, receipt shows stored content, storage refusal)')
 def _run():
     try: asyncio.run(main())
     except SystemExit: raise

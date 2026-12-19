@@ -41,11 +41,11 @@ function chain(table) {
       if (mode === 'slow') await wait(F.slowMs || 1500);
       rows.push(row);
       if (mode === 'lost') throw new TypeError('Failed to fetch');   // stored, but the answer never arrives
-      return { data: { case_no: row.case_no, created_at: row.created_at }, error: null };
+      return { data: { case_no: row.case_no, created_at: row.created_at, type: row.type, details: row.details }, error: null };
     }
     if (op === 'select' && filters.case_no) {
       const r = rows.find(x => x.case_no === filters.case_no && x.user_id === uid);   // own rows only (RLS)
-      return { data: r ? { case_no: r.case_no, created_at: r.created_at } : null, error: null };
+      return { data: r ? { case_no: r.case_no, created_at: r.created_at, type: r.type, details: r.details } : null, error: null };
     }
     return { data: [], error: null };
   }

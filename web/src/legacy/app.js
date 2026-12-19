@@ -358,16 +358,24 @@ document.addEventListener('click',async e=>{const el=e.target.closest('[data-act
  S.spend=S.spend||[];S.spend.push({a:Math.round(a),n,d:view.p.day||0,at:Date.now(),c:+((document.getElementById('sp-cat')||{}).value||5)});save();render();break}
  case 'spendRm':{S.spend=(S.spend||[]).filter(x=>String(x.at)!==d.id);save();render();break}
  case 'shareApp':{const u='https://tamerrrabee-sketch.github.io/yalla-app/';if(navigator.share)navigator.share({title:'Yalla',text:t('shareAppMsg'),url:u}).catch(()=>{});else if(navigator.clipboard)navigator.clipboard.writeText(u).then(()=>toast(t('copiedLink')));break}
- case 'sendReport':{// H2: a report is 'received' only when the Yalla server accepted it; a retry keeps the same reference
+ case 'sendReport':{// H2: a report is 'received' only when the Yalla server accepted it; a retry keeps the same reference.
+  // Retest: once an attempt MAY have landed (answer lost / interrupted), its content is frozen: retries resend exactly
+  // the first version, and a receipt shows what the server stored. Edits can follow as a separate new report.
   const ta=document.getElementById('r-txt');const txt=ta?ta.value:(view.p.txt||'');view.p.txt=txt;
   let r=view.p.rid&&S.reports.find(x=>x.id===view.p.rid);if(r&&r.state==='pending')break;
   if(!r){r={id:reportRef(),type:view.p.sel||'r_over',text:txt,booking:view.p.id||null,at:Date.now(),state:'pending'};S.reports.push(r);view.p.rid=r.id}
-  else{r.type=view.p.sel||r.type;r.text=txt;r.state='pending';r.code=null}
-  save();render();const res=await (window.YC&&YC.sendReport?YC.sendReport(r):Promise.resolve({ok:false,code:'not_connected'})).catch(()=>({ok:false,code:'unknown'}));
+  else if(!r.maybe){r.type=view.p.sel||r.type;r.text=txt;r.state='pending';r.code=null}   // never reached the server: send the edited version
+  else{r.state='pending';r.code=null}                                                      // may be stored: resend the frozen first version
+  r.sent={type:r.type,text:r.text};
+  if(!save()){r.state='failed';r.code='storage';render();break}   // no durable record of the reference: do not send
+  render();const res=await (window.YC&&YC.sendReport?YC.sendReport(r):Promise.resolve({ok:false,code:'not_connected'})).catch(()=>({ok:false,code:'unknown'}));
   const cur=S.reports.find(x=>x.id===r.id);if(!cur)break;
-  if(res&&res.ok){cur.state='received';cur.synced=true;cur.serverAt=res.at||null;const bk=cur.booking&&S.bookings.find(x=>x.id===cur.booking);if(bk)bk.caseNo=cur.id}
-  else{cur.state='failed';cur.code=(res&&res.code)||(res&&res.msg?'not_connected':'unknown')}
-  save();if(view.name==='report'&&view.p.rid===cur.id)render();break}
+  if(res&&res.ok){cur.state='received';cur.synced=true;cur.serverAt=res.at||null;cur.maybe=false;
+   if(res.stored){cur.type=res.stored.type||cur.type;cur.text=res.stored.text!=null?res.stored.text:cur.text}   // show what the server holds
+   const bk=cur.booking&&S.bookings.find(x=>x.id===cur.booking);if(bk)bk.caseNo=cur.id}
+  else{cur.state='failed';cur.code=(res&&res.code)||(res&&res.msg?'not_connected':'unknown');if(cur.code==='unknown')cur.maybe=true}
+  save();if(view.name==='report'&&view.p.rid===cur.id){delete view.p.txt;delete view.p.sel;render()}break}
+ case 'rpNew':{const base=view.p.rid&&S.reports.find(x=>x.id===view.p.rid);const pre=view.p.edit||null;view.p={id:view.p.id||(base&&base.booking)||null,fresh:1};if(pre){view.p.sel=pre.type;view.p.txt=pre.text}render();break}
  case 'pct':view.p.pct=+d.v;render();break;
  case 'ef':view.p.f=d.v;render();break;
  case 'quote':go('careReq',{i:+d.i});break;
@@ -667,7 +675,7 @@ document.addEventListener('keydown',e=>{if(e.ctrlKey||e.metaKey||e.altKey)return
 // ---------------- v6: 100 more features ----------------
 ['trips','tripsBin','packCustom','todoCustom','pins','phFav','recentTools'].forEach(k=>{if(!Array.isArray(S[k]))S[k]=[]});
 // H2: a report left 'pending' by a closed app is uncertain; older reports never had a state (sent in the background).
-(Array.isArray(S.reports)?S.reports:(S.reports=[])).forEach(r=>{if(!r||typeof r!=='object')return;if(r.state==='pending'){r.state='failed';r.code='unknown'}else if(!r.state){r.state=r.synced?'received':'failed';r.code=r.synced?null:'legacy'}});['visitedAt','prate','dayNames','cityStamps'].forEach(k=>{if(!S[k]||typeof S[k]!=='object')S[k]={}});
+(Array.isArray(S.reports)?S.reports:(S.reports=[])).forEach(r=>{if(!r||typeof r!=='object')return;if(r.state==='pending'){r.state='failed';r.code='unknown';r.maybe=true}else if(!r.state){r.state=r.synced?'received':'failed';r.code=r.synced?null:'legacy'}});['visitedAt','prate','dayNames','cityStamps'].forEach(k=>{if(!S[k]||typeof S[k]!=='object')S[k]={}});
 const appendMain=(h,x)=>{const i=h.lastIndexOf('</main>');return i<0?h+x:h.slice(0,i)+x+h.slice(i)};
 const ARSPEAK=(txt,rate)=>{try{speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(txt);const vs=speechSynthesis.getVoices();u.voice=vs.find(v=>/^ar-EG/i.test(v.lang))||vs.find(v=>/^ar/i.test(v.lang))||null;u.lang=u.voice?u.voice.lang:'ar-EG';u.rate=rate||.85;speechSynthesis.speak(u)}catch(_){toast(t('noArVoice'))}};
 const fileSize=n=>n<1024?n+' B':n<1048576?(n/1024).toFixed(1)+' KB':(n/1048576).toFixed(1)+' MB';
