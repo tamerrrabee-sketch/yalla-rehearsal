@@ -7,6 +7,7 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+  workflow_call:   # called by pages.yml so every publish runs this suite on the same commit
 permissions:
   contents: read
 
@@ -35,7 +36,7 @@ jobs:
         working-directory: web
         run: npm run build
       - name: Install browser
-        run: pip install playwright opencv-python-headless numpy && python -m playwright install --with-deps chromium
+        run: pip install playwright opencv-python-headless numpy pyyaml && python -m playwright install --with-deps chromium
       - name: Smoke test, golden render and lazy screens on the Vite build
         run: |
           printf 'window.YALLA_CONFIG={};\n' > web/dist/config.js
@@ -63,6 +64,7 @@ jobs:
           python tests/repair_h8a_check.py
           python tests/repair_h8b_check.py
           python tests/repair_h6_startup_check.py
+          python tests/release_gate_check.py
           python tests/repair_h3_check.py
           python tests/repair_h3_locale_check.py
           python tests/repair_h2_check.py

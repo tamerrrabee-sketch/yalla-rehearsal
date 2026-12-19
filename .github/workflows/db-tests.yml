@@ -5,6 +5,7 @@ on:
   pull_request:
     paths: ['supabase/**', '.github/workflows/db-tests.yml']
   workflow_dispatch:
+  workflow_call:   # called by pages.yml so every publish runs this suite on the same commit
 jobs:
   sql:
     runs-on: ubuntu-24.04
@@ -24,4 +25,4 @@ jobs:
         run: |
           set -euo pipefail
           bash supabase/tests/run_local.sh | tee out.txt
-          test "$(grep -c 'TESTS PASSED' out.txt)" -eq 55
+          test "$(grep -c 'TESTS PASSED' out.txt)" -eq 57

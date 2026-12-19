@@ -1,4 +1,8 @@
-# Publishes the app to GitHub Pages (free) on every push to main.
+# Publishes the app to GitHub Pages (free). Sprint 4 release gate: EVERY publish path (push to main and manual
+# dispatch) first runs the full browser suite (test.yml) and the database suite (db-tests.yml) on this same commit,
+# and publishes only if both succeeded, only from main, and only this exact SHA. It also keeps the release and its
+# matching rollback pair (previous live app + current worker policy, tools/make_rollback.mjs) as build artifacts.
+# Publishing still needs the owner's decision: see docs/RELEASE_RUNBOOK.md.
 name: Deploy app to GitHub Pages
 
 on:
@@ -7,17 +11,32 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: pages
-  cancel-in-progress: true
+  cancel-in-progress: false   # never cut a publish off half way
 
 jobs:
+  browser-tests:
+    uses: ./.github/workflows/test.yml
+  database-tests:
+    uses: ./.github/workflows/db-tests.yml
+
   deploy:
+    needs: [browser-tests, database-tests]
+    if: ${{ github.ref == 'refs/heads/main' && needs.browser-tests.result == 'success' && needs.database-tests.result == 'success' }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Publish only the exact commit that was tested
+        run: test "$(git rev-parse HEAD)" = "${{ github.sha }}"
 
       - uses: actions/setup-python@v5
         with:
@@ -51,6 +70,25 @@ jobs:
           mkdir -p site
           cp -r web/dist/. site/
           touch site/.nojekyll
+
+      - name: Prepare the matching rollback pair (previous live app + current worker policy)
+        run: |
+          if git fetch --depth=1 origin gh-pages:prev-pages 2>/dev/null; then
+            git worktree add /tmp/prev prev-pages
+            node tools/make_rollback.mjs /tmp/prev rollback-site
+          else
+            echo "No previous release to pair with."
+          fi
+
+      - name: Keep the release and its rollback pair
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ github.sha }}
+          path: |
+            site
+            rollback-site
+          if-no-files-found: warn
+          retention-days: 90
 
       - name: Publish to the gh-pages branch
         uses: peaceiris/actions-gh-pages@v4
