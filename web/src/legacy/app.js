@@ -378,8 +378,13 @@ document.addEventListener('click',async e=>{const el=e.target.closest('[data-act
  case 'acctIn':case 'acctUp':{const em=(document.getElementById('a-email')||{}).value||'',pw=(document.getElementById('a-pw')||{}).value||'';if(!window.YC)break;el.disabled=true;(a==='acctIn'?YC.signIn(em,pw):YC.signUp(em,pw)).then(r=>{toast(r.msg);render()});break}
  case 'acctOut':if(window.YC)YC.signOut().then(()=>render());break;
  case 'resetAll':{if(!LIVE.rsAsk){LIVE.rsAsk=1;render();setTimeout(()=>{const b=document.querySelector('[data-act=resetAll]');if(b)b.focus()},0);break}LIVE.rsAsk=0;
-  // H1: queued sends go with the rest; the sign-in is kept and the visitor is told which
-  const cl=window.YC&&YC.clearLocal?YC.clearLocal():{};try{localStorage.removeItem(KEY);localStorage.removeItem('yalla-outbox')}catch(_){}LIVE.undoDoc=null;LIVE.shared=null;S=Object.assign(JSON.parse(JSON.stringify({lang:S.lang,onboarded:false,profile:{name:'',nationality:'DE',purpose:'ancient',who:'solo',budget:'mid',access:false,arrive:'',days:3,interests:['history','food']},currency:'EUR',itin:defaultItin,bookings:[],reports:[],visa:{},depart:{},care:{step:0,hospital:null}})));save();stack=[];view={name:'welcome',p:{}};render();toast(cl.signedIn?t('rs9DoneAcct',{e:cl.email}):cl.guest?t('rs9DoneGuest'):t('rs9DoneOff'));break}
+  // H1: queued sends go with the rest; the sign-in is kept and the visitor is told which. Nothing is reported as
+  // cleared unless storage confirms it (queue gone, and the app data either gone or replaced by the fresh state).
+  const cl=window.YC&&YC.clearLocal?YC.clearLocal():(()=>{try{localStorage.removeItem('yalla-outbox');return {ok:localStorage.getItem('yalla-outbox')===null}}catch(_){return {ok:false}}})();
+  let keyGone=false;if(cl.ok){try{localStorage.removeItem(KEY);keyGone=localStorage.getItem(KEY)===null}catch(_){keyGone=false}}
+  if(!cl.ok||!keyGone){toast(t('rs9Fail'));render();break}
+  LIVE.undoDoc=null;LIVE.shared=null;S=Object.assign(JSON.parse(JSON.stringify({lang:S.lang,onboarded:false,profile:{name:'',nationality:'DE',purpose:'ancient',who:'solo',budget:'mid',access:false,arrive:'',days:3,interests:['history','food']},currency:'EUR',itin:defaultItin,bookings:[],reports:[],visa:{},depart:{},care:{step:0,hospital:null}})));save();stack=[];view={name:'welcome',p:{}};render();
+  toast((cl.signedIn?t('rs9DoneAcct',{e:cl.email}):cl.guest?t('rs9DoneGuest'):t('rs9DoneOff'))+(cl.sending?' '+t('rs9Sending',{n:cl.sending}):''));break}
  }
 });
 document.addEventListener('change',e=>{const el=e.target;if(el.matches('[data-act=visaChk]')){S.visa[el.dataset.k]=el.checked;save()}if(el.matches('[data-act=dep]')){S.depart[el.dataset.k]=el.checked;save()}});

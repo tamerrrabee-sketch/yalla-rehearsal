@@ -34,8 +34,19 @@ try {
   }
 } catch (_) { /* local storage is optional */ }
 // Clear this phone: queued sends go with the rest of the local data. The sign-in itself is kept (see the app's message).
-YC.clearLocal = () => { try { localStorage.removeItem(OUTBOX); } catch (_) {} const u = YC.user;
-  return { signedIn: !!u && !u.is_anonymous, guest: !!u && !!u.is_anonymous, email: (u && !u.is_anonymous && u.email) || '' }; };
+// H1 (retest): clearing has its own generation. Work that has not been sent yet is cancelled; a request already on the
+// wire cannot be recalled (it is counted in `sending` and the app says so); a late answer to it never re-queues anything.
+// The clear only counts once storage confirms the queue is gone; otherwise nothing is cancelled and ok=false.
+let clearGen = 0, sending = 0;
+YC.clearGen = () => clearGen;
+YC._sending = d => { sending = Math.max(0, sending + d); };
+YC.clearLocal = () => {
+  const u = YC.user, who = { signedIn: !!u && !u.is_anonymous, guest: !!u && !!u.is_anonymous, email: (u && !u.is_anonymous && u.email) || '' };
+  let gone = false; try { localStorage.removeItem(OUTBOX); gone = localStorage.getItem(OUTBOX) === null; } catch (_) { gone = false; }
+  if (!gone) return { ok: false, ...who };
+  clearGen++;
+  return { ok: true, sending, ...who };
+};
 
 // Everything below is a no-op until the Supabase URL and anon key are set in config.js
 const noop = async () => ({ ok: false, msg: 'Cloud sync is not set up yet.' });
@@ -148,26 +159,32 @@ else {
   // A refusal from the database (a Postgres error code) is final: the job is dropped, never retried forever.
   const finalErr = e => !!e && typeof e.code === 'string' && /^[0-9A-Z]{5}$/.test(e.code);
   class Fenced extends Error {}
-  async function run(job, ep) {
-    // Sent only by the account that queued it, and only if no account change happened since this send began.
+  class Cleared extends Error {}
+  async function run(job, ep, cg) {
+    // Sent only by the account that queued it, only if no account change happened since this send began, and only
+    // if this phone was not cleared since the job was taken (cg = clear generation at that moment).
+    if (cg !== clearGen) throw new Cleared('cleared');
     if (!job.owner || job.owner === NEXT || uidNow() !== job.owner || ep !== epoch) throw new Fenced('other account');
-    if (job.t === 'review') {
-      // only for the visitor's own completed booking, once (checked by the server)
-      if (!job.data.booking_id) return;
-      const { error } = await sb.rpc('submit_review', { p_booking: job.data.booking_id, p_stars: job.data.stars, p_comment: job.data.comment || null });
-      if (error) throw error;
-    } else if (job.t === 'profile') {
-      const { error } = await sb.from('profiles').upsert({ id: job.owner, ...job.data });
-      if (error) throw error;
-    }
+    YC._sending(1);
+    try {
+      if (job.t === 'review') {
+        // only for the visitor's own completed booking, once (checked by the server)
+        if (!job.data.booking_id) return;
+        const { error } = await sb.rpc('submit_review', { p_booking: job.data.booking_id, p_stars: job.data.stars, p_comment: job.data.comment || null });
+        if (error) throw error;
+      } else if (job.t === 'profile') {
+        const { error } = await sb.from('profiles').upsert({ id: job.owner, ...job.data });
+        if (error) throw error;
+      }
+    } finally { YC._sending(-1); }
   }
   async function enqueue(job) {
-    const ep = epoch;
+    const ep = epoch, cg = clearGen;
     const u = navigator.onLine ? await ensureUser().catch(() => null) : uidNow() && YC.user;
-    if (ep !== epoch) return false;   // the account changed while this was being prepared: do not send or queue it
+    if (ep !== epoch || cg !== clearGen) return false;   // account changed or phone cleared meanwhile: neither send nor queue
     job.owner = (u && u.id) || (YC.user && YC.user.id) || NEXT;
-    try { await run(job, ep); emit(); return true; }
-    catch (e) { if (!finalErr(e)) outbox.push(job); return false; }
+    try { await run(job, ep, cg); emit(); return true; }
+    catch (e) { if (!finalErr(e) && !(e instanceof Cleared) && cg === clearGen) outbox.push(job); return false; }   // a late failure after a clear is dropped
   }
   let flushJob;
   function flush() {
@@ -176,11 +193,12 @@ else {
   }
   async function flushOnce() {
     if (!navigator.onLine || !(await ensureUser().catch(() => null))) return;
-    const ep = epoch, uid = uidNow();
+    const ep = epoch, uid = uidNow(), cg = clearGen;
     const mine = outbox.take(j => j.owner === uid);   // other accounts' jobs are never touched
     for (let i = 0; i < mine.length; i++) {
+      if (cg !== clearGen) break;   // cleared: the jobs taken out are discarded, not put back or sent
       if (ep !== epoch || uidNow() !== uid) { mine.slice(i).forEach(j => outbox.push(j)); break; }
-      try { await run(mine[i], ep); } catch (e) { if (!finalErr(e)) outbox.push(mine[i]); }
+      try { await run(mine[i], ep, cg); } catch (e) { if (!finalErr(e) && !(e instanceof Cleared) && cg === clearGen) outbox.push(mine[i]); }
     }
     emit();
   }

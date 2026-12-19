@@ -112,6 +112,54 @@ async def main():
             check('still signed in as a@example.test' in toast, f'says the sign-in stays ({toast[:160]!r})')
             await flush(pg); check(not await rows(pg, 'profiles'), 'nothing sent after clearing')
         else: FAILS.append('missing control [data-act=resetAll]')
+        await ctx.close()
+        # 8–11 (retest) clearing while work is in flight: a held send is distinguished, a late answer re-queues nothing,
+        # jobs not yet sent are never sent; reload and reconnect replay nothing
+        async def clear(pg):
+            await pg.evaluate("YallaApp.go('settings')"); await pg.wait_for_timeout(500)
+            await pg.click('[data-act=resetAll]'); await pg.wait_for_timeout(200); await pg.click('[data-act=resetAll]'); await pg.wait_for_timeout(400)
+            return ' '.join(await pg.evaluate("[...document.querySelectorAll('.toast')].map(e=>e.textContent)"))
+        HOLD = "__fake.gate=new Promise(r=>window.__rel=r); 0"
+        for outcome in ('fail', 'ok'):
+            # direct send held on the wire, then cleared
+            ctx, pg = await page(b, {'user': A})
+            await pg.evaluate(HOLD); await pg.evaluate("window.__p=" + PROFILE + "; 0"); await pg.wait_for_timeout(300)
+            msg = await clear(pg)
+            check('already being sent' in msg, f'[{outcome}] clear says a send was already on its way ({msg[:120]!r})')
+            await pg.evaluate(("__fake.netDown=true;" if outcome == 'fail' else "") + "__fake.gate=null; window.__rel(); 0"); await pg.wait_for_timeout(500)
+            await pg.evaluate("__fake.netDown=false")
+            check(not await queued(pg), f'[{outcome}] late answer to a held send does not re-queue it after clear')
+            pr = await rows(pg, 'profiles')
+            check(len(pr) == (1 if outcome == 'ok' else 0), f'[{outcome}] the send already on the wire is the only one that can land ({pr})')
+            await pg.reload(); await pg.wait_for_timeout(1500); await flush(pg)   # the in-page fake starts empty: any row now is a replay
+            check(not await rows(pg, 'profiles') and not await queued(pg), f'[{outcome}] reload + reconnect replays nothing')
+            await ctx.close()
+            # flush of two queued jobs: first held on the wire, then cleared; the second is never sent
+            ctx, pg = await page(b, {'user': A, 'ownBookings': {'u-a': ['b1']}})
+            await pg.evaluate("__fake.netDown=true"); await pg.evaluate("YC.saveReview({booking_id:'b1',stars:5})"); await pg.evaluate(PROFILE)
+            await pg.evaluate("__fake.netDown=false;" + HOLD); await pg.evaluate("window.dispatchEvent(new Event('online'))"); await pg.wait_for_timeout(300)
+            await clear(pg)
+            base = await pg.evaluate("__fake.calls.filter(c=>c.rpc==='submit_review').length")   # the offline attempt + the held one
+            await pg.evaluate(("__fake.netDown=true;" if outcome == 'fail' else "") + "__fake.gate=null; window.__rel(); 0"); await pg.wait_for_timeout(600)
+            await pg.evaluate("__fake.netDown=false")
+            calls = await pg.evaluate("__fake.calls.filter(c=>c.rpc==='submit_review').length") - base
+            check(not await rows(pg, 'profiles') and calls <= 1, f'[{outcome}] the job not yet sent is never sent after clear (profiles={await rows(pg, "profiles")}, review calls={calls})')
+            check(not await queued(pg), f'[{outcome}] nothing put back after clear during a flush')
+            await pg.reload(); await pg.wait_for_timeout(1500); await flush(pg)
+            check(not await rows(pg, 'profiles') and not await queued(pg), f'[{outcome}] reload + reconnect after clear during a flush replays nothing')
+            await ctx.close()
+        # 12 storage refuses removal: no "cleared", data and queue stay, retry works once storage recovers
+        ctx, pg = await page(b, {'user': A})
+        await pg.evaluate("__fake.netDown=true"); await pg.evaluate(PROFILE); await pg.evaluate("__fake.netDown=false")
+        await pg.evaluate("(()=>{const r=Storage.prototype.removeItem;window.__rmOrig=r;Storage.prototype.removeItem=function(k){if(String(k).startsWith('yalla-'))throw new DOMException('denied','SecurityError');return r.call(this,k)}})()")
+        msg = await clear(pg)
+        check('could not be fully cleared' in msg and 'Cleared from this phone' not in msg, f'refused storage: not reported as cleared ({msg[:120]!r})')
+        check(len(await queued(pg)) == 1 and await pg.evaluate("!!localStorage.getItem('yalla-demo-v1')"), 'refused storage: queue and data still there (truthfully)')
+        await pg.evaluate("Storage.prototype.removeItem=window.__rmOrig; 0")
+        msg = await clear(pg)
+        check('Cleared from this phone' in msg and not await queued(pg), f'clear works once storage recovers ({msg[:80]!r})')
+        await pg.reload(); await pg.wait_for_timeout(1500); await flush(pg)
+        check(not await rows(pg, 'profiles') and not await queued(pg), 'acknowledged clear survives reload and reconnect')
         await ctx.close(); await b.close()
     if FAILS:
         print('H1 CHECK FAILED:'); [print(' -', f) for f in FAILS]; sys.exit(1)
