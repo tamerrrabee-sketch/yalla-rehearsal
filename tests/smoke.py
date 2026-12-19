@@ -43,7 +43,10 @@ async def main():
             await pg.route('**/*', local_only)
             await pg.goto(BASE, wait_until='load')
             await pg.wait_for_function('() => !!window.YallaApp && !!window.YC')
-            await pg.click('.lang'); await pg.click(f'[data-act="pickLang"][data-l="{lang}"]'); await pg.wait_for_timeout(600)
+            await pg.click('.lang'); await pg.click(f'[data-act="pickLang"][data-l="{lang}"]')
+            for _ in range(60):   # wait for the selected language itself, not a fixed delay (packs load over the network)
+                if await pg.evaluate('YallaApp.state().lang') == lang and await pg.evaluate('document.documentElement.lang') == lang: break
+                await pg.wait_for_timeout(250)
             if await pg.evaluate('YallaApp.state().lang') != lang: problems.append(f'[{lang}] language did not switch')
             for v in VIEWS:
                 name, arg = (v if isinstance(v, list) else [v, {}])
