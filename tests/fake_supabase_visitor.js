@@ -24,6 +24,12 @@ function chain(table) {
       if (!uid || payload.id !== uid) return { data: null, error: { message: 'new row violates row-level security policy for table "profiles"', code: '42501' } };
       (F.rows.profiles = F.rows.profiles || []).push({ ...payload, by: uid }); return { data: null, error: null };
     }
+    if (table === 'sos_events' && op === 'insert') {   // retest H3: SOS recording outcomes; F.sosMode = ok | net | rls
+      if (F.gate) await F.gate;
+      if (F.sosMode === 'net') throw new TypeError('Failed to fetch');
+      if (F.sosMode === 'rls') return { data: null, error: { message: 'new row violates row-level security policy', code: '42501' } };
+      (F.rows.sos = F.rows.sos || []).push({ ...payload, by: uid }); return { data: null, error: null };
+    }
     if (table !== 'reports') return { data: maybe ? null : [], error: null };
     const rows = F.rows.reports;
     if (op === 'insert') {

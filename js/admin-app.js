@@ -22,10 +22,19 @@ const REPORT_TYPES = { r_over: 'Asked for more money', r_noshow: 'Did not show u
 let sb = null;
 // H3: what happened to the team alert for an SOS event. 'Queued' only means a request was handed to the sender:
 // it is not proof that a phone received it or that anyone saw it. Acknowledgement is the "Seen" column.
-const SOS_ALERT = { not_attempted: 'No alert attempted', disabled: 'Alerts are off: nobody was notified', not_configured: 'Alerts not set up: nobody was notified',
-  queue_failed: 'Alert could not be queued: nobody was notified', queued: 'Alert queued (not proof of delivery)' };
-const sosAlert = x => x.dispatch_state === undefined ? '<span class="muted">Unknown (database not updated)</span>'
-  : `${esc(SOS_ALERT[x.dispatch_state] || x.dispatch_state)}${x.dispatch_state === 'queued' && x.last_alert_at ? ` <span class="muted">${when(x.last_alert_at)}</span>` : ''}`;
+// Retest: the LATEST attempt is shown separately from earlier queue evidence (a later failure does not mean nobody was
+// alerted), and events with no attempt records say their history is unknown instead of guessing.
+const SOS_ALERT = { not_attempted: 'No alert attempted', disabled: 'Latest attempt: alerts are off, no alert queued',
+  not_configured: 'Latest attempt: alerts not set up, no alert queued', queue_failed: 'Latest attempt could not be queued', queued: 'Alert queued (not proof of delivery)' };
+const sosAlert = x => {
+  if (x.dispatch_state === undefined) return '<span class="muted">Unknown (database not updated)</span>';
+  if (x.alert_history === 'unknown') return `Alert history unknown (no attempt records)${x.unverified_alert_at ? ` <span class="muted">· recorded time ${when(x.unverified_alert_at)}, unverified</span>` : ''}`;
+  const qAt = x.last_queued_at || (x.dispatch_state === 'queued' ? x.last_alert_at : null);
+  let h = esc(SOS_ALERT[x.dispatch_state] || x.dispatch_state);
+  if (x.dispatch_state === 'queued' && qAt) h += ` <span class="muted">${when(qAt)}</span>`;
+  else if (x.last_queued_at) h += ` <span class="muted">· earlier alert queued ${when(x.last_queued_at)} (not proof of delivery)</span>`;
+  return h;
+};
 let D = { sos: [], reports: [], bookings: [], apps: [], reviews: [], care: [], providers: [], errors: [], docs: [], comms: [], tips: [], owners: [], alerts: [], threads: [] };
 // H5: what each list last loaded. A failed refresh keeps the rows already shown and says so; a list that never loaded
 // shows an error, never "none". LS.ok[key] = time of the last good read; LS.fail / LS.denied = keys whose last read failed.

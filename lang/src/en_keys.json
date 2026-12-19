@@ -442,5 +442,13 @@
  "installIos": "On iPhone: tap the Share button, then “Add to Home Screen”.",
  "installBtn": "Install",
  "liveTemp": "Giza now",
- "complaints": "Tourist complaints (24/7)"
+ "complaints": "Tourist complaints (24/7)",
+ "sosRecordedWithLocation": "Event and location recorded. This did not call emergency services or confirm a staff response.",
+ "sosNotRecorded": "No event was sent. Use the emergency call options above if you need urgent help.",
+ "sosUnverified": "Yalla could not verify that your event was recorded. Use the emergency call options above.",
+ "sosTools": "Emergency options",
+ "sosRecordedNoLocation": "Event recorded without location. This did not call emergency services or confirm a staff response.",
+ "sosToolsD": "In immediate danger, call emergency services now. Opening this panel sends nothing.",
+ "sosRecord": "Record an event with Yalla (may use location)",
+ "sosRecording": "Trying to record your event. Do not wait here if you are in danger."
 }

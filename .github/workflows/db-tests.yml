@@ -24,4 +24,4 @@ jobs:
         run: |
           set -euo pipefail
           bash supabase/tests/run_local.sh | tee out.txt
-          test "$(grep -c 'TESTS PASSED' out.txt)" -eq 51
+          test "$(grep -c 'TESTS PASSED' out.txt)" -eq 52

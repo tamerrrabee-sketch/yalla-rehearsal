@@ -151,7 +151,7 @@ else {
     const { error } = await sb.from('sos_events').insert({
       lat: pos ? pos.coords.latitude : null, lng: pos ? pos.coords.longitude : null,
       accuracy_m: pos ? Math.round(pos.coords.accuracy) : null, booking_local_id: booking ? booking.id : null,
-      language: ar() ? 'ar' : 'en'
+      language: (l => (['en', 'ar', 'fr', 'de', 'ru', 'zh'].includes(l) ? l : 'en'))(window.YallaApp && window.YallaApp.state().lang)   // retest: all six app languages
     });
     if (error) throw error;
   }
