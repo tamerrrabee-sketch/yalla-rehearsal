@@ -46,6 +46,17 @@ async def send(pg, text, click=False):
     await log.locator('.bot').nth(n).wait_for()
     return log.locator('.bot').nth(n)
 
+# Retest 2: a request "carries" a question if it leaves this origin, or if the question appears in its query, fragment,
+# body or a non-static path (all percent-decoded). Content-hashed static files (compare-Bmhi9YzC.js) are not
+# searched by name: their hashes can contain short words like "hi" by chance.
+STATIC = ('.js', '.mjs', '.css', '.webp', '.avif', '.png', '.jpg', '.jpeg', '.svg', '.ico', '.woff', '.woff2', '.json', '.webmanifest', '.map')
+def carries(u, d, typed):
+    from urllib.parse import unquote_plus
+    x = urlsplit(u)
+    if x.netloc != HOST: return True
+    hay = [unquote_plus(x.query), unquote_plus(x.fragment), unquote_plus(d or '')]
+    if not x.path.lower().endswith(STATIC): hay.append(unquote_plus(x.path))
+    return any(q.lower() in h.lower() for q in typed for h in hay)
 async def tr(pg, k): return await pg.evaluate(f"YallaApp.t({json.dumps(k)})")
 
 async def main():
@@ -80,7 +91,7 @@ async def main():
                     send: document.querySelector('#ask8-form button').getAttribute('aria-label'), label: !!document.querySelector('label[for=ask8-q]')})""")
                 check(lay['sw'] <= lay['w'] and lay['role'] == 'log' and lay['live'] == 'polite' and lay['send'] and lay['label'] and (lay['dir'] == 'rtl') == (lang == 'ar'), f'[{lang} {width}] layout/semantics {lay}')
                 typed = words + [TRAIN[lang]]
-                leaked = [u for u, d in reqs[start:] if urlsplit(u).netloc != HOST or any(q in u or q in d for q in typed)]
+                leaked = [u for u, d in reqs[start:] if carries(u, d, typed)]
                 check(not leaked, f'[{lang} {width}] a request carried the question or left the device: {leaked[:3]}')
                 await ctx.close()
         # functional (en, phone)

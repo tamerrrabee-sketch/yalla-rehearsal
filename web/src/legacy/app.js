@@ -1232,7 +1232,7 @@ async function offlineSave(){if(offBusy)return;
  await Promise.all(files.map(get));
  // retest: "held" is asked of the worker that serves the files (its own lookup), not of any cache on this origin
  const held=async()=>{const r=await swHas(files);return r?r.filter(Boolean).length:-1};
- let n=await held();for(let i=0;i<10&&n>=0&&n<files.length;i++){await new Promise(r=>setTimeout(r,400));const m=await held();if(m===n&&i>2)break;n=m}   // the worker stores in the background
+ const until=Date.now()+8000;let n=await held();for(let i=0;i<10&&n>=0&&n<files.length&&Date.now()<until;i++){await new Promise(r=>setTimeout(r,400));const m=await held();if(m===n&&i>2)break;n=m}   // the worker stores in the background; the wait for it is bounded (retest 2)
  toast(n<0?t('off9NotYet'):n===files.length?t('offDone',{n}):n?t('off9Part',{n,m:files.length}):t('off9Fail'))}finally{offBusy=false}}
 // ask the controlling worker which of these it can serve; null when it does not answer (an older worker)
 function swHas(urls){const sw=navigator.serviceWorker&&navigator.serviceWorker.controller;if(!sw||typeof MessageChannel==='undefined')return Promise.resolve(null);

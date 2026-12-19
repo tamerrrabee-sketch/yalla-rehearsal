@@ -1,10 +1,10 @@
 """Phase 12 browser checks: Discover band on Home and the four guide screens.
 390 and 1280 px, English and Arabic, light and dark; axe-core; no page-wide horizontal scroll; cards open the right
 screen; no Content Security Policy violations from the app. Run with the built app served on :8765."""
-import asyncio, sys
+import asyncio, json, os, sys
 from playwright.async_api import async_playwright
 
-BASE = 'http://localhost:8765/'
+BASE = os.environ.get('BASE', 'http://localhost:8765/')
 AXE = open('web/node_modules/axe-core/axe.min.js').read()
 FAILS = []; N = [0]
 def check(ok, what):
@@ -15,7 +15,17 @@ async def axe(pg, what, seen):
     n = len(seen)
     [await pg.wait_for_timeout(100) for _ in range(30) if await pg.evaluate("!!document.getElementById('app') && document.getElementById('app').classList.contains('enter')")]  # enter-done: let the screen entrance finish
     await pg.evaluate(AXE)
-    v = await pg.evaluate("axe.run(document,{runOnly:{type:'tag',values:['wcag2a','wcag2aa','wcag21a','wcag21aa']}}).then(r=>r.violations.map(v=>v.id+' '+v.nodes[0].target))")
+    # retest 2: scan only after reveal/entrance animations have finished (bounded), so a half-faded element is not
+    # measured mid-animation; if a contrast flag still appears, record the computed colours and opacity chain
+    await pg.evaluate("Promise.race([Promise.all(document.getAnimations().map(a=>a.finished.catch(()=>0))), new Promise(r=>setTimeout(r,3000))]).then(()=>0)")
+    await pg.wait_for_timeout(150)
+    r = await pg.evaluate("""axe.run(document,{runOnly:{type:'tag',values:['wcag2a','wcag2aa','wcag21a','wcag21aa']}}).then(r=>r.violations.map(v=>{
+      const d={id:v.id,target:String(v.nodes[0].target)};
+      if(v.id==='color-contrast'){d.nodes=v.nodes.slice(0,3).map(n=>{const el=document.querySelector(n.target[0]);const chain=[];let e=el;while(e&&e.nodeType===1&&chain.length<8){const c=getComputedStyle(e);chain.push({tag:e.tagName.toLowerCase()+(e.className?'.'+String(e.className).trim().replace(/\\s+/g,'.'):''),color:c.color,bg:c.backgroundColor,opacity:c.opacity,anims:e.getAnimations().map(a=>a.playState+':'+(a.currentTime|0)).join(',')});e=e.parentElement}return {target:String(n.target),summary:n.any&&n.any[0]&&n.any[0].message,chain}})}
+      return d}))""")
+    v = [x['id'] + ' ' + x['target'] for x in r]
+    if any(x['id'] == 'color-contrast' for x in r):
+        print('CONTRAST DETAIL', what, json.dumps([x for x in r if x['id'] == 'color-contrast'], ensure_ascii=False)[:3000])
     check(not v, f'axe {what}: {v}'); N[0] += 1
     await pg.wait_for_timeout(400); del seen[n:]   # axe-core adds its own <style>; not the app's
 

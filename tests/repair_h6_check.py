@@ -6,12 +6,15 @@ from playwright.async_api import async_playwright
 BASE = os.environ.get('BASE', 'http://localhost:8765/')
 FAILS = []
 HELD = []
+TIMES = []   # seconds each offline save took to give its result
 def check(ok, msg):
     if not ok: FAILS.append(msg)
 STATE = ("sessionStorage.setItem('yalla-splash','1');if(!localStorage.getItem('yalla-demo-v1'))localStorage.setItem('yalla-demo-v1', JSON.stringify({lang:'en',langChosen:true,onboarded:true,"
          "itin:[[{id:'pyramids',time:'08:00'}]],profile:{name:'T',nationality:'DE',purpose:'ancient',who:'solo',budget:'mid',access:false,arrive:'',days:3,interests:['history']}}))")
 async def page(b, sw, block=(), hold=(), pre=''):
     ctx = await b.new_context(viewport={'width': 390, 'height': 844}, service_workers='allow' if sw else 'block'); pg = await ctx.new_page()
+    if os.environ.get('H6_CPU_THROTTLE'):   # simulate a slower runner (Chromium CPU throttling)
+        cdp = await ctx.new_cdp_session(pg); await cdp.send('Emulation.setCPUThrottlingRate', {'rate': float(os.environ['H6_CPU_THROTTLE'])})
     async def route(r):
         u = r.request.url
         if u.endswith('/config.js'): return await r.fulfill(body='window.YALLA_CONFIG={}', content_type='application/javascript')
@@ -26,7 +29,15 @@ async def page(b, sw, block=(), hold=(), pre=''):
 async def offline_save(pg, wait=7000):
     await pg.evaluate("window.__toasts=[];new MutationObserver(m=>m.forEach(x=>x.addedNodes.forEach(n=>{if(n.nodeType===1&&/toast/.test(n.className))__toasts.push(n.innerText)}))).observe(document.body,{childList:true,subtree:true});"
                       "document.body.insertAdjacentHTML('beforeend','<button data-act=\"xOffline\" id=\"t-off\">save</button>')")
-    await pg.click('#t-off'); await pg.wait_for_timeout(wait)
+    await pg.click('#t-off')
+    # retest 2: wait for the result message itself (bounded), not a fixed time: a slower machine may need longer than
+    # the old 6-7 s observation. The bound is the product's own: download deadline + an 8 s readiness wait + margin.
+    bound = max(wait, 45000); t0 = asyncio.get_event_loop().time()
+    while (asyncio.get_event_loop().time() - t0) * 1000 < bound:
+        ts = await pg.evaluate("__toasts")
+        if any('Loading' not in x for x in ts): break
+        await pg.wait_for_timeout(200)
+    TIMES.append(round(asyncio.get_event_loop().time() - t0, 1))
     return ' | '.join(await pg.evaluate("__toasts"))
 async def controlled(pg):
     for _ in range(40):
@@ -50,7 +61,7 @@ async def main():
         else: FAILS.append('worker never took control')
         await ctx.close()
         # 3 partial: two files cannot be fetched
-        ctx, pg = await page(b, True, block=('icons/og.jpg', 'icons/qr.png'))
+        ctx, pg = await page(b, True, block=('icons/og.jpg', 'icons/qr.png'), pre=';window.__yOffMs=3000')   # a blocked request that hangs instead of failing ends at this deadline
         if await controlled(pg):
             t = await offline_save(pg)
             check('Ready for offline' not in t and 'Tap again to finish' in t, f'partial save says so ({t!r})')
@@ -77,7 +88,7 @@ async def main():
         else: FAILS.append('missing control [data-act=xLazyRetry]')
         await ctx.close()
         # 5 (retest) readiness is asked of the serving worker: files that sit only in an unrelated cache do not count
-        ctx, pg = await page(b, True, block=('icons/og.jpg', 'icons/qr.png'))
+        ctx, pg = await page(b, True, block=('icons/og.jpg', 'icons/qr.png'), pre=';window.__yOffMs=3000')   # a blocked request that hangs instead of failing ends at this deadline
         if await controlled(pg):
             await pg.evaluate("caches.open('someone-else').then(c=>Promise.all(['icons/og.jpg','icons/qr.png'].map(f=>c.put(new URL(f,location.href).href,new Response('x'))))).then(()=>1)")
             t = await offline_save(pg)
@@ -89,7 +100,10 @@ async def main():
         if await controlled(pg):
             t = await offline_save(pg, 6000)
             check('Tap again to finish' in t and 'Ready for offline' not in t, f'hung download ends as partial after the deadline ({t!r})')
-            await pg.evaluate("window.__toasts=[]"); await pg.click('#t-off'); await pg.wait_for_timeout(5000)
+            await pg.evaluate("window.__toasts=[]"); await pg.click('#t-off')
+            for _ in range(100):
+                if await pg.evaluate("__toasts.length"): break
+                await pg.wait_for_timeout(200)
             check(len(await pg.evaluate("__toasts")) > 0, 'the button works again after a hung download')
         else: FAILS.append('worker never took control (hung download)')
         await ctx.close()
@@ -109,7 +123,7 @@ async def main():
         await ctx.close(); await b.close()
     if FAILS:
         print('H6 CHECK FAILED:'); [print(' -', f) for f in FAILS]; sys.exit(1)
-    print('H6 browser checks OK (no worker: not available; worker: ready only when held; partial; failed screen file: retry/reload, recovery)')
+    print('H6 browser checks OK (no worker: not available; worker: ready only when held; partial; failed screen file: retry/reload, recovery); result times s:', TIMES)
 def _run():
     try: asyncio.run(main())
     except SystemExit: raise
