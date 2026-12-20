@@ -28,6 +28,27 @@ window.dispatchEvent(new Event('yalla-cloud'));
 CONFIRMED = "{ id: 'u1', email: 'v@example.com', is_anonymous: false, email_confirmed_at: '2026-12-01T00:00:00Z' }"
 GUEST = "{ id: 'g1', is_anonymous: true }"
 
+SETTLE_MS = 2000
+
+async def settle_entrance(pg, what):
+    # Wait only for the screen's entrance fade (the 0.22 s 'yIn' animation on <main>, base.css) to finish, so axe
+    # measures colours at rest rather than mid-fade. Fails clearly if it has not finished within SETTLE_MS.
+    state = await pg.evaluate("""async ms => {
+        const end = performance.now() + ms;
+        for (;;) {
+            const m = document.querySelector('main');   // re-read each pass: a re-render brings a new <main> and fade
+            if (!m) return 'no <main> element';
+            const fades = m.getAnimations().filter(a => a.animationName === 'yIn' && a.playState !== 'finished');
+            if (!fades.length) return 'ok';
+            const left = end - performance.now();
+            if (left <= 0) return 'entrance fade still running after ' + ms + ' ms';
+            await Promise.race([Promise.all(fades.map(a => a.finished)).catch(() => null),
+                                new Promise(r => setTimeout(r, Math.min(left, 100)))]);
+        }
+    }""", SETTLE_MS)
+    check(state == 'ok', f'{what}: screen did not settle before the accessibility check ({state})')
+    return state == 'ok'
+
 async def axe(pg, what):
     [await pg.wait_for_timeout(100) for _ in range(30) if await pg.evaluate("!!document.getElementById('app') && document.getElementById('app').classList.contains('enter')")]  # enter-done: let the screen entrance finish
     await pg.evaluate(AXE)
@@ -58,7 +79,8 @@ async def main():
         await pg.evaluate("__rt.n=3;__rt.avg=3.7"); await pg.evaluate("YallaApp.go('place',{id:'philae'})"); await pg.wait_for_timeout(400)
         card = await pg.inner_text('.rt8')
         check('3.7' in card and 'from 3 visitors' in card, f'score and count shown: {card!r}')
-        await axe(pg, 'place ratings card')
+        if await settle_entrance(pg, 'place ratings card'):
+            await axe(pg, 'place ratings card')
         await pg.evaluate("__rt.fail=true"); await pg.click('.rt8b[data-s="2"]'); await pg.wait_for_timeout(300)
         check('Not saved' in await pg.inner_text('.rt8'), 'failure shown')
         await pg.evaluate("__rt.fail=false;__rt.mine=2"); await pg.evaluate("YallaApp.go('place',{id:'karnak'})"); await pg.wait_for_timeout(300)
