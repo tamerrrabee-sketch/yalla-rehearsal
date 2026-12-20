@@ -130,20 +130,31 @@ function answerTopic(q) {
   return `<p>${t('ask8None')}</p><div class="ask8a"><button class="pill" data-act="x8Find" data-q="${esc(q)}">${ic('search', 'currentColor', 14)} ${t('ask8Search')}</button>${goBtn('team', t('tc8T'))}</div>`;
 }
 
+const CHIPS = ['ask8Q1', 'ask8Q2', 'ask8Q3', 'ask8Q4', 'ask8Q5'];
+const entryHtml = m => `<div class="ask8m ${m.me ? 'me' : 'bot'}">${m.me ? esc(m.q) : m.html}</div>`;
+const emptyHtml = () => `<div class="ask8empty"><div class="b">${t('ask8Try')}</div><div class="ask8a">${CHIPS.map(k => `<button class="pill" data-act="x8Ask" data-q="${esc(t(k))}">${t(k)}</button>`).join('')}</div></div>`;
+
 export function install_ask_1() {
   V.ask = () => {
     const msgs = view.p.msgs || (view.p.msgs = []);
-    const chips = ['ask8Q1', 'ask8Q2', 'ask8Q3', 'ask8Q4', 'ask8Q5'];
     return topbar(t('ask8T')) + `<main class="stack ask8">
      <p class="note8" role="note">${ic('chat', 'currentColor', 20)}<span>${t('ask8D')}</span></p>
-     <div class="ask8log" role="log" aria-live="polite" aria-label="${t('ask8T')}">${msgs.length ? msgs.map(m => `<div class="ask8m ${m.me ? 'me' : 'bot'}">${m.me ? esc(m.q) : m.html}</div>`).join('') : `<div class="ask8empty"><div class="b">${t('ask8Try')}</div><div class="ask8a">${chips.map(k => `<button class="pill" data-act="x8Ask" data-q="${esc(t(k))}">${t(k)}</button>`).join('')}</div></div>`}</div>
+     <div class="ask8log" role="log" aria-live="polite" aria-label="${t('ask8T')}">${msgs.length ? msgs.map(entryHtml).join('') : emptyHtml()}</div>
      <form class="ask8f8" id="ask8-form" role="search"><label class="sr8" for="ask8-q">${t('ask8T')}</label><input id="ask8-q" type="text" autocomplete="off" maxlength="160" placeholder="${t('ask8Ph')}"><button type="submit" class="btn" aria-label="${t('ask8Send')}">${ic('up', 'currentColor', 20)}</button></form></main>`;
   };
   const ask = q => {
     q = String(q || '').trim().slice(0, 160); if (!q) return;
     const msgs = view.p.msgs || (view.p.msgs = []);
-    msgs.push({ me: 1, q }, { html: answer(q) }); if (msgs.length > 40) msgs.splice(0, msgs.length - 40);
-    window.YallaApp.render ? window.YallaApp.render() : null;
+    const added = [{ me: 1, q }, { html: answer(q) }];
+    msgs.push(...added); if (msgs.length > 40) msgs.splice(0, msgs.length - 40);
+    // Add only the new question and reply to the live log; the rest of the screen (header photo, logo, form) stays as it
+    // is, and earlier messages are not re-announced. The oldest entries leave the log as the 40-entry cap is reached.
+    const log = view.name === 'ask' && document.querySelector('.ask8log');
+    if (log) {
+      const empty = log.querySelector('.ask8empty'); if (empty) empty.remove();
+      log.insertAdjacentHTML('beforeend', added.map(entryHtml).join(''));
+      while (log.children.length > msgs.length) log.firstElementChild.remove();
+    } else if (window.YallaApp.render) window.YallaApp.render();
     requestAnimationFrame(() => { const l = document.querySelector('.ask8log'); if (l && l.lastElementChild) l.lastElementChild.scrollIntoView({ block: 'nearest' }); const i = document.getElementById('ask8-q'); if (i) i.focus(); });
   };
   document.addEventListener('submit', e => { if (e.target && e.target.id === 'ask8-form') { e.preventDefault(); const i = document.getElementById('ask8-q'); const q = i ? i.value : ''; if (i) i.value = ''; ask(q); } });
