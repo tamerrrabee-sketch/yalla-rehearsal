@@ -1,0 +1,52 @@
+# Diagnostic only (rehearsal repository): reproduce 'axe place ratings card: color-contrast .ok' from
+# tests/phase10_check.py on the same GitHub runner image as test.yml. Builds and tests only; nothing is deployed,
+# no secrets, read-only token. Runs on pushes to this diagnostic branch or by hand.
+name: Diagnose ratings-card contrast
+on:
+  push:
+    branches: ['diag/ratings-contrast']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install web dependencies
+        working-directory: web
+        run: npm ci
+      - name: Build with Vite (same as test.yml)
+        working-directory: web
+        run: npm run build
+      - name: Install browser (same as test.yml)
+        run: pip install playwright opencv-python-headless numpy pyyaml && python -m playwright install --with-deps chromium
+      - name: Versions
+        run: python -m playwright --version; python -c "import playwright, sys; print(sys.version)"; node --version
+      - name: Same order as test.yml up to phase10, then phase10 five more times and the probe
+        run: |
+          printf 'window.YALLA_CONFIG={};\n' > web/dist/config.js
+          (cd web/dist && python -m http.server 8765 &)
+          sleep 1
+          set +e
+          for t in smoke lazy_check journey_check provider_check admin_check phase10_check; do python tests/$t.py > diag-$t.log 2>&1; echo "$t exit=$?" | tee -a diag-summary.txt; tail -3 diag-$t.log; done
+          for i in 1 2 3 4 5; do python tests/phase10_check.py > diag-phase10-repeat-$i.log 2>&1; echo "phase10 repeat $i exit=$?" | tee -a diag-summary.txt; tail -2 diag-phase10-repeat-$i.log; done
+          python .github/diag/contrast_probe.py diag-probe | tee diag-probe.txt
+          exit 0
+      - name: Keep the evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: ratings-contrast-diagnosis
+          path: |
+            diag-*.log
+            diag-summary.txt
+            diag-probe.txt
+            diag-probe/
+          retention-days: 14
