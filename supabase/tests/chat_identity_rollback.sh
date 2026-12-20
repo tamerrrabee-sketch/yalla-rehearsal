@@ -1,69 +1,133 @@
 #!/usr/bin/env bash
-# Sprint 4: chat message references across rollback, on a POPULATED database (650 earlier rows in the thread).
-# A visitor message and a team reply are committed with references whose answers are "lost". Then:
-#   1 the supported rollback (older app only, schema kept): status finds both, retries store nothing new;
-#   2 the removal script refuses without explicit confirmation;
-#   3 confirmed removal + re-apply: references are restored and verified; status finds both; retries store nothing
-#     new; no new notification or audit entry;
-#   4 references lost without the archive (manual drop): status says 'unknown', never 'missing'.
+# Sprints 4-5: chat message references across rollback/removal cycles on a POPULATED database (650 earlier rows).
+# Each scenario starts from a fresh copy in which a visitor message and a team reply were committed with references
+# whose answers were "lost". Statuses are checked for BOTH roles; whenever a status is "ok" the original reference is
+# retried and must return the original row with no new row, audit entry or notification.
+#   A  app-only rollback (schema kept)
+#   B  confirmed removal -> re-apply (twice); a second removal before re-apply is refused
+#   C  column dropped by hand, ledger kept -> re-apply restores from the ledger, verified
+#   D  ledger lost with the column -> 'lost' and 'unknown' for both, sticky across re-apply and a refused removal;
+#      recovery refuses until the original mappings are restored from a backup, then recovers
+#   E  one mapping missing after a confirmed removal -> 'lost' (affected 'unknown', other 'ok'), sticky; recovery
+#      after restoring that mapping
+#   F  one mapping missing while the column is live -> removal records 'lost' and refuses; recovery from the live column
+#   G  removal repeated before re-apply with a mapping missing -> second removal refused; re-apply -> 'lost'
+#   H  a failure late in re-apply rolls the whole re-apply back; re-apply after fixing it succeeds
+# The older two-argument functions are checked to work after every scenario.
 # Fail-before: OLD_REF=<commit> runs the same steps with that commit's migration and removal script.
 # Usage: PGHOST=/tmp PGPORT=54329 PGUSER=postgres bash supabase/tests/chat_identity_rollback.sh
 set -uo pipefail
 case ${PGHOST:-localhost} in localhost|127.0.0.1|::1|/*) ;; *) echo 'Refusing a non-local PGHOST.' >&2; exit 2;; esac
 cd "$(dirname "$0")/../.."
-DB=yalla_chat_ids; P="psql -X -q -At -v ON_ERROR_STOP=1 -U postgres -d $DB"
+DB=yalla_chat_ids; TPL=yalla_chat_ids_tpl; P="psql -X -q -At -v ON_ERROR_STOP=1 -U postgres -d $DB"
 UP=supabase/migrations/20261221_01_chat_client_ids.sql; DOWN=supabase/rollbacks/20261221_01_chat_client_ids.down.sql
 if [[ -n ${OLD_REF:-} ]]; then T=$(mktemp -d); git show "$OLD_REF:$UP" > $T/up.sql; git show "$OLD_REF:$DOWN" > $T/down.sql; UP=$T/up.sql; DOWN=$T/down.sql; echo "(fail-before mode: $OLD_REF)"; fi
 FAILS=0; ok() { echo "  ok   $1"; }; bad() { echo "  FAIL $1"; FAILS=$((FAILS+1)); }
 expect() { [[ "$2" == "$3" ]] && ok "$1 ($2)" || bad "$1: got '$2', want '$3'"; }
-psql -X -q -U postgres -d postgres -c "drop database if exists $DB" -c "create database $DB" >/dev/null 2>&1
-$P -f supabase/tests/supabase_shim.sql >/dev/null 2>&1; $P -f supabase/schema.sql >/dev/null 2>&1; $P -f supabase/v7_providers.sql >/dev/null 2>&1
-for f in supabase/migrations/*.sql; do case "$f" in *20261221_*) ;; *) $P -f "$f" >/dev/null 2>&1;; esac; done
 V=00000000-0000-0000-0000-00000000c1d1; ADMIN=00000000-0000-0000-0000-00000000c1d2
-$P >/dev/null <<SQL
+A=aaaaaaaa-1111-4111-8111-00000000c1d1; B=bbbbbbbb-1111-4111-8111-00000000c1d2
+claims() { echo "{\"sub\":\"$1\",\"role\":\"authenticated\",\"email\":\"$2\",\"is_anonymous\":false}"; }
+asv() { $P -c "set role authenticated" -c "select set_config('request.jwt.claims','$(claims $V ids-visitor@test.local)',false)" -c "$1" 2>/dev/null | tail -1; }
+ast() { $P -c "set role authenticated" -c "select set_config('request.jwt.claims','$(claims $ADMIN ids-team@test.local)',false)" -c "$1" 2>/dev/null | tail -1; }
+counts() { $P -c "select (select count(*) from public.support_messages where thread_user='$V') || '/' || (select count(*) from net.calls) || '/' || (select count(*) from public.audit_log where action like 'chat.%')"; }
+apply() { $P -f "$UP" >/dev/null 2>&1; }
+remove() { PGOPTIONS="-c yalla.chat_identity_removal=archive-and-remove" $P -f "$DOWN" >/dev/null 2>&1; }
+state() { $P -c "select state from public.chat_identity_state" 2>/dev/null; }
+vstat() { asv "select public.my_message_status('$A')"; }
+tstat() { ast "select public.team_reply_status('$V', '$B')"; }
+
+# template: populated, migrated, two committed attempts
+psql -X -q -U postgres -d postgres -c "drop database if exists $TPL" -c "create database $TPL" >/dev/null 2>&1
+TP="psql -X -q -At -v ON_ERROR_STOP=1 -U postgres -d $TPL"
+$TP -f supabase/tests/supabase_shim.sql >/dev/null 2>&1; $TP -f supabase/schema.sql >/dev/null 2>&1; $TP -f supabase/v7_providers.sql >/dev/null 2>&1
+for f in supabase/migrations/*.sql; do case "$f" in *20261221_*) ;; *) $TP -f "$f" >/dev/null 2>&1;; esac; done
+$TP >/dev/null <<SQL
 insert into auth.users (id, email, email_confirmed_at, is_anonymous) values ('$V', 'ids-visitor@test.local', now(), false), ('$ADMIN', 'ids-team@test.local', now(), false);
 insert into public.admins (email) values ('ids-team@test.local') on conflict do nothing;
 insert into public.support_messages (thread_user, sender, topic, body, created_at)
   select '$V', case when g % 3 = 0 then 'team' else 'visitor' end, 'trip', 'earlier message ' || g || ' · رسالة', now() - interval '30 days' + g * interval '1 minute' from generate_series(1, 650) g;
+insert into public.app_settings (key, value) values ('ntfy_topic', 'fixture-topic') on conflict (key) do update set value = excluded.value;
 SQL
-claims() { echo "{\"sub\":\"$1\",\"role\":\"authenticated\",\"email\":\"$2\",\"is_anonymous\":false}"; }
-asv() { $P -c "set role authenticated" -c "select set_config('request.jwt.claims','$(claims $V ids-visitor@test.local)',false)" -c "$1" | tail -1; }
-ast() { $P -c "set role authenticated" -c "select set_config('request.jwt.claims','$(claims $ADMIN ids-team@test.local)',false)" -c "$1" | tail -1; }
-counts() { $P -c "select (select count(*) from public.support_messages where thread_user='$V') || '/' || (select count(*) from net.calls) || '/' || (select count(*) from public.audit_log where action like 'chat.%')"; }
-A=aaaaaaaa-1111-4111-8111-00000000c1d1; B=bbbbbbbb-1111-4111-8111-00000000c1d2
-apply() { $P -f "$UP" >/dev/null 2>&1 || echo "  (apply reported an error)"; }
-apply
-$P -c "insert into public.app_settings (key, value) values ('ntfy_topic', 'fixture-topic') on conflict (key) do update set value = excluded.value" >/dev/null
+P0=$P; P="$TP"; apply
 IDV=$(asv "select public.send_team_message('Is Karnak open tonight?', 'trip', '$A')")
 IDT=$(ast "select public.team_reply('$V', 'Yes, until 21:00.', '$B')")
-echo "committed (answers lost): visitor $IDV, team $IDT; rows/notifications/audit $(counts)"
-C0=$(counts)
-echo "== 1 supported rollback: older app only, schema kept"
-expect "visitor status" "$(asv "select public.my_message_status('$A')")" "$IDV"
-expect "team status" "$(ast "select public.team_reply_status('$V', '$B')")" "$IDT"
-expect "visitor retry" "$(asv "select public.send_team_message('Is Karnak open tonight?', 'trip', '$A')")" "$IDV"
-expect "team retry" "$(ast "select public.team_reply('$V', 'Yes, until 21:00.', '$B')")" "$IDT"
-expect "older two-argument functions unchanged" "$(asv "select left(public.send_team_message('Older app message', 'general'), 3)")" "ok:"
-C0=$(counts)
-echo "== 2 removal without confirmation"
-if $P -f "$DOWN" >/dev/null 2>&1; then bad "removal ran without confirmation (it is not an app rollback)"; else ok "removal refused without confirmation"; fi
-echo "== 3 confirmed removal, then re-apply"
-PGOPTIONS="-c yalla.chat_identity_removal=archive-and-remove" $P -f "$DOWN" >/dev/null 2>&1 || bad "confirmed removal failed"
-expect "messages kept after removal" "$(counts | cut -d/ -f1)" "$(echo $C0 | cut -d/ -f1)"
+P=$P0
+echo "template: 650 earlier rows; committed with lost answers: visitor $IDV, team $IDT"
+fresh() { echo "== $1"; psql -X -q -U postgres -d postgres -c "drop database if exists $DB" -c "create database $DB template $TPL" >/dev/null 2>&1; C0=$(counts); }
+retries_ok() {   # only when a status is ok: the original reference returns the original row, nothing new anywhere
+  [[ "$(vstat)" == "$IDV" ]] && expect "$1 visitor retry" "$(asv "select public.send_team_message('Is Karnak open tonight?', 'trip', '$A')")" "$IDV"
+  [[ "$(tstat)" == "$IDT" ]] && expect "$1 team retry" "$(ast "select public.team_reply('$V', 'Yes, until 21:00.', '$B')")" "$IDT"
+  expect "$1 no new row, notification or audit entry" "$(counts)" "$C0"; }
+legacy_ok() { expect "$1 older two-argument visitor send" "$(asv "select left(public.send_team_message('Older app message', 'general'), 3)")" "ok:"
+  expect "$1 older two-argument team reply" "$(ast "select left(public.team_reply('$V', 'Older app reply'), 3)")" "ok:"; }
+
+fresh "A app-only rollback (schema kept)"
+expect "A visitor status" "$(vstat)" "$IDV"; expect "A team status" "$(tstat)" "$IDT"; retries_ok A
+if $P -f "$DOWN" >/dev/null 2>&1; then bad "A removal ran without confirmation"; else ok "A removal refused without confirmation"; fi
+expect "A still intact" "$(state)" "intact"; legacy_ok A
+
+fresh "B confirmed removal, then re-apply (twice)"
+remove || bad "B confirmed removal failed"
+if remove; then bad "B a second removal before re-apply ran"; else ok "B second removal before re-apply refused"; fi
+apply; apply
+expect "B state" "$(state)" "intact"; expect "B visitor status" "$(vstat)" "$IDV"; expect "B team status" "$(tstat)" "$IDT"; retries_ok B; legacy_ok B
+
+fresh "C column dropped by hand, ledger kept"
+$P -c "alter table public.support_messages drop column client_id cascade" >/dev/null 2>&1
 apply
-expect "visitor status after re-apply" "$(asv "select public.my_message_status('$A')")" "$IDV"
-expect "team status after re-apply" "$(ast "select public.team_reply_status('$V', '$B')")" "$IDT"
-expect "visitor retry after re-apply" "$(asv "select public.send_team_message('Is Karnak open tonight?', 'trip', '$A')")" "$IDV"
-expect "team retry after re-apply" "$(ast "select public.team_reply('$V', 'Yes, until 21:00.', '$B')")" "$IDT"
-expect "no new row, notification or audit entry" "$(counts)" "$C0"
-expect "ledger state" "$($P -c "select state from public.chat_identity_state" 2>/dev/null)" "intact"
-expect "migration recorded" "$($P -c "select count(*) from public.schema_migrations where version = '20261221_01_chat_client_ids'")" "1"
-echo "== 4 references lost without the archive (manual drop), then re-apply"
-$P -c "alter table public.support_messages drop column client_id cascade" -c "delete from public.chat_client_id_archive" >/dev/null 2>&1 || $P -c "alter table public.support_messages drop column client_id cascade" >/dev/null 2>&1
+expect "C state" "$(state)" "intact"; expect "C visitor status" "$(vstat)" "$IDV"; expect "C team status" "$(tstat)" "$IDT"; retries_ok C
+
+fresh "D ledger lost with the column"
+$P -c "create table public.ledger_backup as select * from public.chat_client_id_archive" >/dev/null 2>&1
+$P -c "alter table public.support_messages drop column client_id cascade" -c "delete from public.chat_client_id_archive" >/dev/null 2>&1
+apply; expect "D state" "$(state)" "lost"; expect "D visitor status" "$(vstat)" "unknown"; expect "D team status" "$(tstat)" "unknown"
+apply; expect "D still lost after another re-apply" "$(state)" "lost"
+if remove; then bad "D removal ran while lost"; else ok "D removal refused while lost"; fi
+apply; expect "D visitor status after removal attempt + re-apply" "$(vstat)" "unknown"; expect "D team status" "$(tstat)" "unknown"; expect "D state" "$(state)" "lost"
+expect "D recovery refuses without the mappings" "$($P -c "select left(public.chat_identity_recover(), 10)" 2>/dev/null)" "still lost"
+expect "D nothing new while lost" "$(counts)" "$C0"
+$P -c "insert into public.chat_client_id_archive select * from public.ledger_backup on conflict do nothing" >/dev/null 2>&1
+expect "D recovery after restoring the mappings from a backup" "$($P -c "select left(public.chat_identity_recover(), 9)" 2>/dev/null)" "recovered"
+expect "D state" "$(state)" "intact"; expect "D visitor status" "$(vstat)" "$IDV"; expect "D team status" "$(tstat)" "$IDT"; retries_ok D
+
+fresh "E one mapping missing after a confirmed removal"
+remove || bad "E removal failed"
+$P -c "create table public.one_backup as select * from public.chat_client_id_archive where client_id = '$A'" -c "delete from public.chat_client_id_archive where client_id = '$A'" >/dev/null 2>&1
+apply; apply
+expect "E state" "$(state)" "lost"; expect "E affected visitor status" "$(vstat)" "unknown"; expect "E intact team status" "$(tstat)" "$IDT"
+if remove; then bad "E removal ran while lost"; else ok "E removal refused while lost"; fi
+apply; expect "E still lost" "$(state)" "lost"; expect "E visitor still unknown" "$(vstat)" "unknown"
+expect "E recovery refuses while the mapping is missing" "$($P -c "select left(public.chat_identity_recover(), 10)" 2>/dev/null)" "still lost"
+$P -c "insert into public.chat_client_id_archive select * from public.one_backup" >/dev/null 2>&1
+expect "E recovery after restoring the mapping" "$($P -c "select left(public.chat_identity_recover(), 9)" 2>/dev/null)" "recovered"
+expect "E visitor status" "$(vstat)" "$IDV"; retries_ok E
+
+fresh "F one mapping missing while the column is live"
+$P -c "delete from public.chat_client_id_archive where client_id = '$A'" >/dev/null 2>&1
+if remove; then bad "F removal ran with a mismatched ledger"; else ok "F removal refused"; fi
+expect "F state recorded" "$(state)" "lost"
+expect "F column kept: visitor status" "$(vstat)" "$IDV"; expect "F team status" "$(tstat)" "$IDT"
+expect "F recovery from the live column" "$($P -c "select left(public.chat_identity_recover(), 9)" 2>/dev/null)" "recovered"
+remove || bad "F removal after recovery failed"; apply
+expect "F state" "$(state)" "intact"; expect "F visitor status" "$(vstat)" "$IDV"; retries_ok F
+
+fresh "G removal repeated before re-apply, with a mapping missing"
+remove || bad "G removal failed"
+$P -c "delete from public.chat_client_id_archive where client_id = '$A'" >/dev/null 2>&1
+if remove; then bad "G second removal ran"; else ok "G second removal refused"; fi
 apply
-expect "visitor status after an identity loss" "$(asv "select public.my_message_status('$A')")" "unknown"
-expect "team status after an identity loss" "$(ast "select public.team_reply_status('$V', '$B')")" "unknown"
-expect "ledger state" "$($P -c "select state from public.chat_identity_state" 2>/dev/null)" "lost"
-expect "a fresh reference still works" "$(asv "select left(public.send_team_message('A new question', 'trip', 'cccccccc-1111-4111-8111-00000000c1d3'), 3)")" "ok:"
+expect "G state" "$(state)" "lost"; expect "G affected visitor status" "$(vstat)" "unknown"; expect "G team status" "$(tstat)" "$IDT"
+expect "G nothing new" "$(counts)" "$C0"
+
+fresh "H a failure late in re-apply"
+remove || bad "H removal failed"
+$P -c "alter table public.schema_migrations add constraint h_block check (version <> '20261221_01_chat_client_ids')" >/dev/null 2>&1
+if apply; then bad "H re-apply should have failed"; else ok "H re-apply failed"; fi
+expect "H all-or-nothing: column absent" "$($P -c "select count(*) from information_schema.columns where table_name='support_messages' and column_name='client_id'")" "0"
+expect "H all-or-nothing: state unchanged" "$(state)" "removed"
+$P -c "alter table public.schema_migrations drop constraint h_block" >/dev/null 2>&1
+apply; expect "H state" "$(state)" "intact"; expect "H visitor status" "$(vstat)" "$IDV"; expect "H team status" "$(tstat)" "$IDT"; retries_ok H; legacy_ok H
+
+psql -X -q -U postgres -d postgres -c "drop database if exists $DB" -c "drop database if exists $TPL" >/dev/null 2>&1
 if [[ $FAILS -gt 0 ]]; then echo "CHAT ID ROLLBACK: $FAILS FAILED"; exit 1; fi
 echo "ALL CHAT ID ROLLBACK TESTS PASSED"

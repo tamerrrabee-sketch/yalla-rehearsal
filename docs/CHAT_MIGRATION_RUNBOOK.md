@@ -8,7 +8,8 @@ Both migrations are **local drafts**. Nothing here may run against a hosted data
   - Adds `support_messages.client_id`, unique per thread.
   - Adds 3-argument send and reply functions that store at most one message per reference.
   - Adds exact status lookups.
-  - Adds an **identity ledger**: `chat_client_id_archive` and `chat_identity_state`.
+  - Adds an **identity ledger**. Triggers record every reference in `chat_client_id_archive` when its message is stored, and remove it when the message is deleted. They also keep an immutable baseline (count plus a sum of per-row hashes over message id, thread, sender and client id) in `chat_identity_state`. Nothing else ever moves that baseline.
+  - Adds `chat_identity_recover()`: an explicit, verified recovery. Only the database owner can run it, by hand.
   - Additive only. The 2-argument functions are unchanged.
 - **20261221_02_chat_history_pages**
   - Adds newest-first, paginated history: `my_team_messages_page` and `team_thread_page`.
@@ -18,24 +19,45 @@ Both migrations are **local drafts**. Nothing here may run against a hosted data
 
 **Roll back the app, not the schema.** Older apps keep calling the unchanged 2-argument functions and the capped lists, and every stored reference is kept.
 
-`supabase/rollbacks/20261221_01_chat_client_ids.down.sql` is **not** an app rollback:
-- It refuses to run unless `yalla.chat_identity_removal = 'archive-and-remove'` is set.
-- When confirmed, it archives every reference with a count and checksum inside one transaction, under a `SHARE ROW EXCLUSIVE` lock on `support_messages`.
-- Re-applying 01 restores the references and verifies them.
-- If the ledger was tampered with, or the column was dropped without the archive, the ledger state becomes `lost`. The status functions then answer `unknown`, never `missing`, for anything they cannot find. Clients keep those attempts unresolved and never resend them.
+`supabase/rollbacks/20261221_01_chat_client_ids.down.sql` is **not** an app rollback. It runs in two transactions:
+
+1. **Verify.** It checks the ledger against the baseline and the live column. A mismatch is committed as `lost`, which is sticky, and nothing is removed.
+2. **Guarded removal.** It refuses unless all of these hold:
+   - `yalla.chat_identity_removal = 'archive-and-remove'` is set;
+   - the column still exists (a second removal is refused);
+   - the ledger is `intact`.
+
+   It then re-verifies under a `SHARE ROW EXCLUSIVE` lock and removes the column, the new functions and the insert trigger. The ledger, the delete trigger and the baseline stay. It never rewrites the baseline.
+
+Re-applying 01 puts archived references back onto their own messages (same id, thread and sender). It then verifies four things:
+- the ledger count and hash sum against the baseline;
+- every surviving mapping against its message;
+- that no live reference is missing from the ledger;
+- the earlier state.
+
+It says `intact` only if all of these pass and the state was not `lost`. A loss stays `lost` through any number of later removals and re-applies. While `lost`, the status functions answer `unknown`, never `missing`, for anything they cannot find, and both apps keep those attempts unresolved and send nothing.
+
+**Clearing `lost`** happens only through `select public.chat_identity_recover();`:
+- **If the column was never lost**, the live column is the truth. The ledger and baseline are rebuilt from it.
+- **If the column was lost**, recovery succeeds only when the ledger again matches the **original** baseline, which means the missing mappings have been restored into `chat_client_id_archive` from a backup. Otherwise it reports `still lost` and changes nothing.
+- **If there is no baseline at all**, only a database restore helps.
 
 ## Transaction boundaries and locks
 
-- **01** runs in one transaction with `lock_timeout = 5s` and `statement_timeout = 120s`.
-  - `ALTER TABLE … ADD COLUMN` without a default is metadata-only, but needs a brief `ACCESS EXCLUSIVE` lock.
-  - The unique index is built non-concurrently inside the transaction, which holds a `SHARE` lock that blocks writes while it builds.
-  - Measure the time on the staging copy (`\timing`). If it exceeds the agreed window, build the index separately with `CREATE UNIQUE INDEX CONCURRENTLY` before running 01; the `if not exists` then skips it.
-  - If the lock timeout fires, the whole transaction rolls back and nothing is half-applied. Retry in a quieter minute.
-- **02** creates functions only, so it takes no table locks beyond the catalog.
-- **The removal script** drains writes itself through its table lock, but only after in-flight sends have been allowed to finish.
-  - Announce a quiet window first.
-  - Stop staff replies.
-  - Check `pg_stat_activity` shows no open transactions on `support_messages`.
+- **01 is one transaction.** It has its own `begin`/`commit`, with `lock_timeout = 5s` and `statement_timeout = 120s`. Apply it with `psql -X -v ON_ERROR_STOP=1 -f` and **without** `-1`, so there is exactly one boundary. Any failure rolls the whole file back. The local fixture includes a late failure that leaves the column absent and the state unchanged.
+  - `ADD COLUMN` without a default is metadata-only, but needs a brief `ACCESS EXCLUSIVE` lock.
+  - The non-concurrent unique index holds a `SHARE` lock that blocks writes while it builds. Measure the time on the staging copy with `\timing`.
+  - The insert trigger updates one ledger-state row. This serialises chat inserts across threads by a few microseconds each, which is fine at chat volume. Measure it on staging.
+- **Optional prebuilt index**, if the build is too slow for the agreed window. Do this **before** 01, as separate statements outside any transaction:
+  ```sql
+  alter table public.support_messages add column if not exists client_id uuid;   -- metadata-only, brief lock
+  create unique index concurrently if not exists support_messages_client
+    on public.support_messages (thread_user, client_id) where client_id is not null;
+  ```
+  Then run 01. It treats a prebuilt, empty column as a first install: it records what exists and sets `intact`, and the `if not exists` skips the index. Check that the concurrent build ended valid: `select indisvalid from pg_index where indexrelid = 'support_messages_client'::regclass;`
+- If the lock timeout fires, the transaction rolls back and nothing is half-applied. Retry in a quieter minute.
+- **02** creates functions only, in its own transaction.
+- **The removal script** needs a quiet window: announce it, stop staff replies, and check `pg_stat_activity` shows no open transactions on `support_messages`. Its step 2 then blocks writes with its table lock.
 
 ## Steps on staging
 
@@ -48,10 +70,11 @@ Both migrations are **local drafts**. Nothing here may run against a hosted data
    sha256sum supabase/migrations/20261221_01_chat_client_ids.sql supabase/migrations/20261221_02_chat_history_pages.sql
    ```
    Apply exactly those files. The `schema_migrations` row alone is not proof of which file ran.
-3. **Apply** with `psql -X -v ON_ERROR_STOP=1 -1 -f …` (01 has its own `begin`/`commit`), then 02.
+3. **Apply** with `psql -X -v ON_ERROR_STOP=1 -f …` (no `-1`: each file is its own single transaction), 01 then 02.
 4. **Verify the ledger and schema:**
    ```sql
-   select state from public.chat_identity_state;                             -- intact
+   select state, n, note from public.chat_identity_state;                    -- intact, n = number of references
+   select * from public.chat_ledger_now();                                  -- n and agg equal the baseline, bad = 0
    select version from public.schema_migrations where version like '20261221_%';   -- both rows
    select proname, pg_get_function_identity_arguments(oid), prosecdef from pg_proc
     where proname in ('send_team_message','team_reply','my_message_status','team_reply_status',
@@ -61,22 +84,32 @@ Both migrations are **local drafts**. Nothing here may run against a hosted data
 5. **Check that PostgREST discovered the functions.**
    - The migrations end with `notify pgrst, 'reload schema'`.
    - In the staging project, call each RPC through the REST API with a synthetic visitor and a synthetic staff token, using both the old and the new argument shapes:
-     - `send_team_message {p_body, p_topic}` and `{p_body, p_topic, p_client_id}`
-     - the same pair for `team_reply`
-     - `my_message_status`, `team_reply_status`
-     - `my_team_messages_page`, `team_thread_page`
+     - `send_team_message`: `{p_body, p_topic}` and `{p_body, p_topic, p_client_id}`
+     - `team_reply`: `{p_user, p_body}` and `{p_user, p_body, p_client_id}`
+     - `my_message_status`: `{p_client_id}`; `team_reply_status`: `{p_user, p_client_id}`
+     - `my_team_messages_page`: `{p_before, p_limit}`; `team_thread_page`: `{p_user, p_before, p_limit}`
    - Each call must return a result, not `PGRST202`. A client that sees `PGRST202` stays in legacy mode until the page reloads, so a cache that has not refreshed means "no automatic confirmation", not duplicates.
 6. **Rehearse.**
    - Old app and new app side by side.
    - Two devices for one staff account.
    - A committed message whose response is lost, using a proxy to drop it: it must reconcile to the same row on both roles.
    - The app-only rollback.
-   - On a second copy only: confirmed removal, then re-apply, with `state = intact` and the same reconciliation.
+   - On a second copy only, with separate approval: confirmed removal, then re-apply, with `state = intact` and the same reconciliation. Also try a second removal, which must be refused.
 7. **Sign off** with the owner before anything else.
 
 ## Local evidence
 
-- `supabase/tests/chat_identity_rollback.sh`: a populated rollback fixture with 650 earlier rows. It covers the app-only rollback, the refused removal, confirmed removal and re-apply with no new row, notification or audit entry, and an identity loss that answers `unknown`.
+- `supabase/tests/chat_identity_rollback.sh`: a populated fixture with 650 earlier rows. It checks both roles through scenarios A–H:
+  - A: the app-only rollback;
+  - B: confirmed removal, then re-apply twice, with a second removal refused;
+  - C: the column dropped by hand while the ledger was kept (verified restore);
+  - D: the ledger lost with the column (sticky `lost` and `unknown`, a refused removal, and recovery only after the mappings are restored);
+  - E: one mapping missing after a removal;
+  - F: one mapping missing while the column is live (removal records `lost`, then recovery from the column);
+  - G: a repeated removal before re-apply;
+  - H: a late failure during re-apply (all or nothing).
+
+  With `OLD_REF=797d678` it reproduces the earlier false recoveries.
 - `supabase/tests/chat_client_ids_test.sql`
 - `supabase/tests/chat_history_pages_test.sql`
 

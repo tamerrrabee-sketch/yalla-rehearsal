@@ -10,59 +10,115 @@
 --   my_message_status(p_client_id)                    'ok:<id>' if this visitor's message with that reference exists, else 'missing'
 --   team_reply_status(p_user, p_client_id)            the same for a team reply in a thread (admins only)
 -- The two-argument functions stay as they are for older app versions.
--- ROLLBACK (sprint 4): the supported rollback is the APP ONLY (older UI against this schema): the schema is additive
--- and the two-argument functions are unchanged, so an older app works as before and every stored reference is kept.
--- supabase/rollbacks/20261221_01_chat_client_ids.down.sql is NOT an app rollback: it refuses to run unless explicitly
--- confirmed, and then first archives every reference (identity ledger below) so that re-applying this file restores
--- them and verifies the restore by count and checksum. If references were ever lost without that archive, the ledger
--- says 'lost' and the status functions answer 'unknown' (never 'missing') for any reference they cannot find, so no
--- client treats a lost identity as proof that a message was never stored.
--- Staging plan: docs/CHAT_MIGRATION_RUNBOOK.md (transaction, locks, ledger/checksum checks, PostgREST discovery).
-
+-- IDENTITY LEDGER (sprint 5). Every reference is recorded the moment its message is stored (trigger), in
+-- chat_client_id_archive, and folded into an order-independent baseline (row count + sum of per-row hashes over
+-- message id, thread, sender and client id) kept in chat_identity_state. Nothing but those triggers moves the baseline:
+-- removal and re-apply never rewrite it, so a later cycle can never turn a known loss into "intact".
+--   * The supported rollback is the APP ONLY: the schema is additive and the two-argument functions are unchanged.
+--   * supabase/rollbacks/20261221_01_chat_client_ids.down.sql is not an app rollback: it first verifies the ledger
+--     (and records 'lost' if it does not match), then refuses unless the ledger is intact, the column is still there
+--     and removal is explicitly confirmed. It never re-baselines.
+--   * Re-applying restores references from the ledger and verifies every surviving mapping and the baseline. Any
+--     mismatch, a missing ledger, or an earlier 'lost' keeps the state 'lost' (sticky); the status functions then answer
+--     'unknown' (never 'missing') for references they cannot find, so no client resends an attempt whose identity is
+--     unknown. Only public.chat_identity_recover() (database owner only, run by hand) can clear 'lost', and only by
+--     verification: from the live column if the column was never lost, otherwise only once the ledger again matches the
+--     original baseline (e.g. missing mappings restored from a backup).
+-- Staging plan: docs/CHAT_MIGRATION_RUNBOOK.md (one transaction, locks, optional prebuilt index, ledger checks,
+-- PostgREST discovery of the old and new functions).
 begin;
 set local lock_timeout = '5s';        -- never queue behind long transactions while holding up chat traffic
 set local statement_timeout = '120s';
 
--- Identity ledger: survives any removal of the feature. Only the owner and security-definer functions touch it.
 create table if not exists public.chat_client_id_archive (
   message_id bigint primary key, thread_user uuid not null, sender text not null, client_id uuid not null,
   archived_at timestamptz not null default now());
 create table if not exists public.chat_identity_state (
   id int primary key default 1 check (id = 1),
   state text not null check (state in ('intact', 'removed', 'lost')),
-  archived int, archived_sum text, restored int, restored_sum text, at timestamptz not null default now());
+  at timestamptz not null default now());
+alter table public.chat_identity_state add column if not exists n bigint;            -- baseline: number of references
+alter table public.chat_identity_state add column if not exists agg bigint;          -- baseline: sum of row hashes mod 2^62
+alter table public.chat_identity_state add column if not exists col_lost boolean not null default false;   -- lost while the column was gone
+alter table public.chat_identity_state add column if not exists note text;
 alter table public.chat_client_id_archive enable row level security;
 alter table public.chat_identity_state enable row level security;
 revoke all on public.chat_client_id_archive, public.chat_identity_state from public, anon, authenticated;
 
+create or replace function public.chat_id_hash(p_id bigint, p_thread uuid, p_sender text, p_cid uuid) returns bigint
+language sql immutable as $$ select ('x' || substr(md5(p_id || '|' || p_thread || '|' || p_sender || '|' || p_cid), 1, 15))::bit(60)::bigint $$;
+-- the ledger as it is now: count and hash sum, plus mismatches against the messages that still exist
+create or replace function public.chat_ledger_now(out n bigint, out agg bigint, out bad bigint) language sql stable security definer set search_path = public as $$
+  select (select count(*) from public.chat_client_id_archive),
+         (select coalesce(sum(public.chat_id_hash(message_id, thread_user, sender, client_id)), 0) % 4611686018427387904 from public.chat_client_id_archive)::bigint,
+         (select count(*) from public.chat_client_id_archive a join public.support_messages m on m.id = a.message_id
+           where m.thread_user <> a.thread_user or m.sender <> a.sender) $$;   -- mappings whose message exists but does not match
+revoke all on function public.chat_ledger_now() from public, anon, authenticated;
+
+-- Keeps the ledger in step with the messages. Uses to_jsonb so it never fails if the column is absent.
+create or replace function public.chat_ids_track_ins() returns trigger language plpgsql security definer set search_path = public as $$
+declare c uuid := (to_jsonb(new) ->> 'client_id')::uuid;
+begin
+  if c is not null then
+    insert into public.chat_client_id_archive (message_id, thread_user, sender, client_id) values (new.id, new.thread_user, new.sender, c) on conflict (message_id) do nothing;
+    if found then update public.chat_identity_state set n = coalesce(n, 0) + 1, agg = (coalesce(agg, 0) + public.chat_id_hash(new.id, new.thread_user, new.sender, c)) % 4611686018427387904 where id = 1; end if;
+  end if;
+  return new;
+end $$;
+create or replace function public.chat_ids_track_del() returns trigger language plpgsql security definer set search_path = public as $$
+declare a record;
+begin
+  delete from public.chat_client_id_archive where message_id = old.id returning * into a;
+  if found then update public.chat_identity_state set n = n - 1, agg = (agg - public.chat_id_hash(a.message_id, a.thread_user, a.sender, a.client_id) + 4611686018427387904) % 4611686018427387904 where id = 1; end if;
+  return old;
+end $$;
+revoke all on function public.chat_ids_track_ins(), public.chat_ids_track_del() from public, anon, authenticated;
+
 do $mig$
-declare had_col boolean; st public.chat_identity_state%rowtype; n_arch int; sum_arch text; n_rest int;
+declare had_col boolean; had_mig boolean; st public.chat_identity_state%rowtype; l record; extra bigint; diff bigint;
 begin
   had_col := exists (select 1 from information_schema.columns where table_schema = 'public' and table_name = 'support_messages' and column_name = 'client_id');
+  had_mig := exists (select 1 from public.schema_migrations where version = '20261221_01_chat_client_ids');
   select * into st from public.chat_identity_state where id = 1;
-  if not had_col then
-    alter table public.support_messages add column client_id uuid;
-  end if;
-  -- restore references archived by the guarded removal (only onto the same message, thread and sender)
-  update public.support_messages m set client_id = a.client_id
-    from public.chat_client_id_archive a
-    where m.id = a.message_id and m.thread_user = a.thread_user and m.sender = a.sender and m.client_id is null;
+  if not had_col then alter table public.support_messages add column client_id uuid; end if;
   if st.id is null then
-    -- first install: if the column already existed (installed before this ledger), references are intact
-    insert into public.chat_identity_state (state) values ('intact');
-  elsif st.state = 'removed' or not had_col then
-    -- verify the ledger is untouched since the removal (count and checksum of the whole archive) and that every archived
-    -- reference whose message still exists is back on that message (messages deleted since then cannot be duplicated)
-    select count(*), coalesce(md5(string_agg(a.message_id || ':' || a.client_id, ',' order by a.message_id)), '')
-      into n_arch, sum_arch from public.chat_client_id_archive a;
-    select count(*) into n_rest from public.chat_client_id_archive a join public.support_messages m on m.id = a.message_id
-      where m.client_id is distinct from a.client_id;   -- references NOT restored
-    update public.chat_identity_state set
-      state = case when st.state = 'removed' and n_arch = coalesce(st.archived, -1) and sum_arch = coalesce(st.archived_sum, '') and n_rest = 0 then 'intact' else 'lost' end,
-      restored = n_arch - n_rest, restored_sum = sum_arch, at = now()
-      where id = 1;
+    if had_mig or exists (select 1 from public.chat_client_id_archive) then
+      -- the feature was installed before but its ledger state is gone: nothing can be verified
+      insert into public.chat_identity_state (state, col_lost, note) values ('lost', not had_col, 'ledger state missing at re-apply');
+    else
+      -- first install (also when the column was prebuilt for a concurrent index): record what exists, then trust it
+      insert into public.chat_identity_state (state) values ('intact');
+      insert into public.chat_client_id_archive (message_id, thread_user, sender, client_id)
+        select id, thread_user, sender, client_id from public.support_messages where client_id is not null on conflict do nothing;
+      select * into l from public.chat_ledger_now();
+      update public.chat_identity_state set n = l.n, agg = l.agg where id = 1;
+    end if;
+  else
+    -- put archived references back on their own messages (same id, thread and sender only)
+    update public.support_messages m set client_id = a.client_id from public.chat_client_id_archive a
+      where m.id = a.message_id and m.thread_user = a.thread_user and m.sender = a.sender and m.client_id is null;
+    select * into l from public.chat_ledger_now();
+    select count(*) into extra from public.support_messages m left join public.chat_client_id_archive a on a.message_id = m.id
+      where m.client_id is not null and (a.message_id is null or a.client_id <> m.client_id);
+    if st.state = 'lost' then
+      update public.chat_identity_state set at = now(), note = coalesce(note, '') || ' | re-applied while lost' where id = 1;   -- sticky
+    elsif l.n is distinct from st.n or l.agg is distinct from st.agg or l.bad > 0 or extra > 0 then
+      update public.chat_identity_state set state = 'lost', col_lost = col_lost or not had_col, at = now(),
+        note = format('re-apply: ledger %s/%s vs baseline %s/%s, %s bad mappings, %s unrecorded', l.n, l.agg, st.n, st.agg, l.bad, extra) where id = 1;
+    else
+      -- verified. Entries whose message no longer exists (e.g. deleted while the feature was removed) cannot point at a
+      -- stored message any more: drop them from the ledger and the baseline together.
+      with gone as (delete from public.chat_client_id_archive a where not exists (select 1 from public.support_messages m where m.id = a.message_id) returning *)
+      select count(*), coalesce(sum(public.chat_id_hash(message_id, thread_user, sender, client_id)), 0) % 4611686018427387904 into l.n, l.agg from gone;
+      update public.chat_identity_state set state = 'intact', n = n - l.n, agg = (agg - l.agg + 4611686018427387904) % 4611686018427387904, at = now(), note = null where id = 1;
+    end if;
   end if;
 end $mig$;
+
+drop trigger if exists chat_ids_track_ins on public.support_messages;
+create trigger chat_ids_track_ins after insert on public.support_messages for each row execute function public.chat_ids_track_ins();
+drop trigger if exists chat_ids_track_del on public.support_messages;
+create trigger chat_ids_track_del after delete on public.support_messages for each row execute function public.chat_ids_track_del();
 
 create unique index if not exists support_messages_client on public.support_messages (thread_user, client_id) where client_id is not null;
 
@@ -70,6 +126,40 @@ create unique index if not exists support_messages_client on public.support_mess
 create or replace function public.chat_ids_intact() returns boolean language sql stable security definer set search_path = public as $$
   select coalesce((select state = 'intact' from public.chat_identity_state where id = 1), false) $$;
 revoke all on function public.chat_ids_intact() from public, anon, authenticated;
+
+-- Explicit, verified recovery (database owner only; never called by the app). Returns what it did.
+create or replace function public.chat_identity_recover() returns text language plpgsql security definer set search_path = public as $$
+declare st public.chat_identity_state%rowtype; l record; has_col boolean;
+begin
+  select * into st from public.chat_identity_state where id = 1 for update;
+  if st.id is null then return 'no ledger state: restore the database from a backup'; end if;
+  if st.state <> 'lost' then return 'nothing to recover: ' || st.state; end if;
+  has_col := exists (select 1 from information_schema.columns where table_schema = 'public' and table_name = 'support_messages' and column_name = 'client_id');
+  if has_col and not st.col_lost then
+    -- the live column was never lost: it is the truth for every surviving message; rebuild the ledger from it
+    delete from public.chat_client_id_archive a where not exists (select 1 from public.support_messages m where m.id = a.message_id and m.client_id = a.client_id and m.thread_user = a.thread_user and m.sender = a.sender);
+    insert into public.chat_client_id_archive (message_id, thread_user, sender, client_id)
+      select id, thread_user, sender, client_id from public.support_messages where client_id is not null on conflict (message_id) do nothing;
+    select * into l from public.chat_ledger_now();
+    update public.chat_identity_state set state = 'intact', n = l.n, agg = l.agg, at = now(), note = 'recovered from the live column' where id = 1;
+    return 'recovered from the live column: ' || l.n || ' references';
+  end if;
+  if st.n is null then return 'still lost: no baseline to verify against; restore from a backup'; end if;
+  -- the column was lost: only the ORIGINAL baseline can vouch for the ledger
+  select * into l from public.chat_ledger_now();
+  if l.n <> st.n or l.agg <> st.agg or l.bad > 0 then
+    return format('still lost: ledger %s/%s, baseline %s/%s, %s bad mappings - restore the missing mappings into chat_client_id_archive from a backup', l.n, l.agg, st.n, st.agg, l.bad);
+  end if;
+  if has_col then
+    update public.support_messages m set client_id = a.client_id from public.chat_client_id_archive a
+      where m.id = a.message_id and m.thread_user = a.thread_user and m.sender = a.sender and m.client_id is null;
+    update public.chat_identity_state set state = 'intact', col_lost = false, at = now(), note = 'recovered: ledger matches the original baseline' where id = 1;
+    return 'recovered: ledger matches the original baseline; references restored';
+  end if;
+  update public.chat_identity_state set state = 'removed', col_lost = false, at = now(), note = 'recovered: ledger matches; re-apply the migration' where id = 1;
+  return 'ledger verified; re-apply the migration to restore references';
+end $$;
+revoke all on function public.chat_identity_recover() from public, anon, authenticated;
 
 create or replace function public.send_team_message(p_body text, p_topic text, p_client_id uuid) returns text
 language plpgsql security definer set search_path = public, extensions as $$
