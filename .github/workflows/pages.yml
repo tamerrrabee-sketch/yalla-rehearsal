@@ -9,7 +9,8 @@
 #     manifest (repository, source, run, attempt, previous served identity, file lists, digests, worker policy); a
 #     rerun of the release already served (every file verified) is a no-op. The release artifact keeps hidden files.
 #   - deploy (environment `production`: with required reviewers the owner approves immediately before deploying):
-#     re-checks that main has not moved and the previous release is still the one served, downloads the release
+#     re-checks that main has not moved (before downloading AND again after packaging, right before deploy-pages) and
+#     that the previous release is still the one served, downloads the release
 #     artifact and verifies it against its manifest (this run, this attempt), deploys exactly that verified site, then
 #     reads the public site back: every file and release.json must match, or the release fails.
 # Rolling back is the separate, manually started, environment-gated workflow rollback.yml.
@@ -148,10 +149,18 @@ jobs:
         uses: actions/upload-pages-artifact@v3
         with:
           path: rel/site
+          name: github-pages-${{ github.run_attempt }}   # sprint 8: attempt-scoped, so a full re-run never meets an earlier attempt's tar
+
+      - name: Still the head of main right before deploying (sprint 8; after packaging)
+        run: |
+          git fetch --no-tags --depth=1 origin +refs/heads/main:refs/remotes/origin/main
+          test "$(git rev-parse refs/remotes/origin/main)" = "${{ github.sha }}"
 
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}
 
       - name: Read the public site back (every file and release.json)
         run: node tools/release/verify.mjs check-served --url "${{ steps.deployment.outputs.page_url }}" --dir rel/site --identity yes --tries 30 --wait 20

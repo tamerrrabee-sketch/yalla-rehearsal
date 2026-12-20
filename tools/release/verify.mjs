@@ -15,6 +15,8 @@
 //   manifest --site S --rollback R --mode paired|bootstrap [--prev P --prev-identity F] --out M
 //       Validates the site and the pair (old app byte-identical to the verified previous served tree, '-rb-' worker
 //       of the same major built from the current worker policy) and writes the manifest.
+//   (sprint 8) every check that binds a served release record reads it again after its last file and requires the
+//   same bytes (or, for a legacy site, 404 at both ends), so a record that changes during the scan is refused.
 //   still-previous --dir REL --url U
 //       (sprint 7) What is served is still, byte for byte, the previous release the pair was built against: the full
 //       recorded previous file list is downloaded and compared, and the served release record (repository, source,
@@ -84,6 +86,12 @@ function pair(rb, prev, policyCode, recordedPolicy) {
 }
 function identityOf(m) { return { repository: m.repository, source_sha: m.source_sha, run_id: String(m.run_id), run_attempt: String(m.run_attempt), site_digest: m.site && m.site.digest, rollback_of: m.rollback_of || null }; }
 
+// Sprint 8: the bound release record is read again after the last file; it must be byte-identical (or still absent)
+async function recordNow(url) { const r = await get(bust(url, 'release.json')); return { status: r.status, body: r.body }; }
+function sameRecord(a, b, what) {
+  if (a.status !== b.status) die(`${what}: the served release record changed during the check (HTTP ${a.status} -> ${b.status})`);
+  if (a.status === 200 && sha(a.body) !== sha(b.body)) die(`${what}: the served release record changed during the check`);
+}
 async function checkFiles(url, files) {
   const bad = [];
   for (const k of Object.keys(files).sort()) {
@@ -100,13 +108,16 @@ async function checkServed(url, dir, { tries = 1, wait = 0, identity = false } =
   let bad = [];
   for (let t = 0; t < tries; t++) {
     bad = [];
+    let r0 = null;
+    if (identity) { try { r0 = await recordNow(url); } catch (e) { bad.push('release.json: ' + e.message); } }
     for (const k of want) {
       let r; try { r = await get(bust(url, k)); } catch (e) { bad.push(`${k}: ${e.message}`); continue; }
       if (r.status !== 200) bad.push(`${k}: HTTP ${r.status}`); else if (sha(r.body) !== files[k]) bad.push(`${k}: served bytes differ`);
       if (bad.length > 5) break;
     }
-    if (!bad.length && identity) {
-      try { const r = await get(bust(url, 'release.json')); if (r.status !== 200 || sha(r.body) !== shaf(join(dir, 'release.json'))) bad.push('release.json: served record differs'); }
+    if (!bad.length && identity) {   // the record must be the expected one at the start AND after the last file
+      try { const r = await recordNow(url); const want = shaf(join(dir, 'release.json'));
+        if (!r0 || r0.status !== 200 || sha(r0.body) !== want || r.status !== 200 || sha(r.body) !== want) bad.push('release.json: served record differs (start or end of the check)'); }
       catch (e) { bad.push('release.json: ' + e.message); }
     }
     if (!bad.length) return want.length;
@@ -136,6 +147,8 @@ if (cmd === 'served-root') {
     if (sha(f.body) !== files[k]) die(`${k}: served bytes differ from the served release record`);
     mkdirSync(dirname(join(out, k)), { recursive: true }); writeFileSync(join(out, k), f.body);
   }
+  let r2; try { r2 = await recordNow(opt.url); } catch (e) { die(e.message); }
+  sameRecord(r, r2, 'fetch-served');
   writeFileSync(join(out, 'release.json'), r.body);
   if (opt.identity) writeFileSync(opt.identity, JSON.stringify({ mode: 'served-manifest', ...identityOf(m), files_count: Object.keys(files).length }, null, 2));
   console.log(`served release ${m.source_sha}${m.rollback_of ? ' (rollback of ' + m.rollback_of + ')' : ''}: ${Object.keys(files).length} files verified`);
@@ -182,9 +195,13 @@ if (cmd === 'served-root') {
     } else if (r.status !== 404) die('a release record is served now; the pair was built against the legacy site');
     const bad = await checkFiles(opt.url, pv.files);
     if (bad.length) die(`served site changed since the pair was built (${bad.length} problems): ${bad.slice(0, 5).join('; ')}`);
+    let r2; try { r2 = await recordNow(opt.url); } catch (e) { die(e.message); }
+    sameRecord(r, r2, 'still-previous');   // sprint 8: same record (or still 404) after the last file
   } else if (pv.mode === 'bootstrap') {
     let x; try { x = await get(bust(opt.url, '')); } catch (e) { die(e.message); }
     if (x.status !== 404 || r.status !== 404) die('something is served now; the bootstrap release assumed an empty site');
+    let r2; try { r2 = await recordNow(opt.url); } catch (e) { die(e.message); }
+    if (r2.status !== 404) die('something is served now; the bootstrap release assumed an empty site');
   } else die('unknown previous mode ' + pv.mode);
   console.log('previous release still served byte for byte: ' + pv.mode + (pv.files ? ` (${Object.keys(pv.files).length} files)` : ''));
 } else if (cmd === 'already-live') {
@@ -219,6 +236,8 @@ if (cmd === 'served-root') {
   if (li.rollback_of) die('the live site is already a rollback (of ' + li.rollback_of + ')');
   for (const k of ['repository', 'source_sha', 'run_id', 'run_attempt', 'site_digest']) if (li[k] !== mi[k]) die(`live ${k} is ${li[k]}, not ${mi[k]}: the live site is not the release being rolled back`);
   await checkServed(opt.url, join(rel, 'site'));
+  let r2; try { r2 = await recordNow(opt.url); } catch (e) { die(e.message); }
+  sameRecord(r, r2, 'rollback');   // sprint 8: the release being rolled back is still the served one after the full byte check
   const rb = pair(join(rel, 'rollback-site'), null, null, m.rollback.policy_sha256);
   if (rb.digest !== m.rollback.digest || rb.sw_sha256 !== m.rollback.sw_sha256) die('rollback files differ from the manifest');
   const rec = { schema: 2, repository: m.repository, source_sha: m.previous.source_sha || 'unrecorded (released before manifests)', rollback_of: m.source_sha,

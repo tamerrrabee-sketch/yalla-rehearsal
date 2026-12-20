@@ -36,7 +36,10 @@ case $rc in
      # sprint 7: a no-op only for the right repository AND served files exactly equal to this build
      set +e; V already-live --identity "$WORK/prev-identity.json" --site "$SITE" --repo "${GITHUB_REPOSITORY:-local}" --source "$GITHUB_SHA"; al=$?; set -e
      case $al in
-       0) echo "already live: $GITHUB_SHA is served at $PAGES_URL with exactly this build's files; nothing to publish"; out publish=false; exit 0 ;;
+       0) # sprint 8: confirm once more (every file and the same record, start and end) before calling it a no-op
+          V check-served --url "$PAGES_URL" --dir "$PREV" --identity yes || fail "the served release changed while it was being confirmed as already live"
+          V already-live --identity "$WORK/prev-identity.json" --site "$SITE" --repo "${GITHUB_REPOSITORY:-local}" --source "$GITHUB_SHA" > /dev/null || fail "already-live confirmation failed"
+          echo "already live: $GITHUB_SHA is served at $PAGES_URL with exactly this build's files (confirmed twice); nothing to publish"; out publish=false; exit 0 ;;
        5) ;;
        *) fail "the served release record cannot be the previous release of this build (wrong repository or ambiguous identity)" ;;
      esac ;;

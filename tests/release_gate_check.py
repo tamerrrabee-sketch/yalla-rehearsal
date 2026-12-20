@@ -75,6 +75,8 @@ def deploy_tail(steps, tree, v, label, identity_cmd):
     if None in (dl, ver, up, dp, rb) or not dl < ver < up < dp < rb:
         v.append(f'{label}: order download<verify<upload-pages<deploy-pages<read-back broken ({dl},{ver},{up},{dp},{rb})'); return
     if (steps[up].get('with') or {}).get('path') != tree: v.append(f'{label}: Pages artifact is not exactly the verified tree {tree}')
+    an = str((steps[up].get('with') or {}).get('name') or ''); dn = str((steps[dp].get('with') or {}).get('artifact_name') or '')
+    if 'github.run_attempt' not in an or an != dn: v.append(f'{label}: the Pages artifact is not attempt-scoped and selected by the same name in deploy-pages ({an!r} vs {dn!r})')
     did = steps[dp].get('id')
     r = run(steps[rb])
     if not did or f'steps.{did}.outputs.page_url' not in r or '--identity yes' not in r or f'--dir {tree}' not in r or '--tries' not in r:
@@ -153,6 +155,9 @@ def pages_rules(text, test_text, db_text):
     if not ver or not all(x in run(ver) for x in ('--source "${{ github.sha }}"', '--run "${{ github.run_id }}"', '--attempt "${{ github.run_attempt }}"', '--repo "${{ github.repository }}"', 'verify.mjs still-previous')):
         v.append('deploy does not bind the artifact to this repository/source/run/attempt and the still-served previous release')
     deploy_tail(ds[(stale or 0):], 'rel/site', v, 'deploy', 'verify.mjs artifact')
+    up2 = idx(ds, lambda s: 'actions/upload-pages-artifact' in uses(s)); dp2 = idx(ds, lambda s: 'actions/deploy-pages' in uses(s))
+    late = [i for i, s_ in enumerate(ds) if up2 is not None and dp2 is not None and up2 < i < dp2 and 'refs/remotes/origin/main' in run(s_) and 'github.sha' in run(s_) and 'test ' in run(s_)]
+    if not late: v.append('deploy does not re-check that main has not moved after packaging, right before deploy-pages')
     if (P.get('concurrency') or {}).get('cancel-in-progress') is not False: v.append('publishes may be cancelled half way')
     return v
 
@@ -219,6 +224,10 @@ MUT = [
     ('bootstrap forced on', lambda s: s.replace('${{ vars.YALLA_BOOTSTRAP_POLICY }}', 'approved-first-release')),
     ('checkout of the branch head', lambda s: s.replace('          ref: ${{ github.sha }}\n          fetch-depth: 0\n', '          fetch-depth: 0\n')),
     ('contents write', lambda s: s.replace('      contents: read\n      pages: write', '      contents: write\n      pages: write')),
+    ('no main re-check after packaging', lambda s: s.replace('      - name: Still the head of main right before deploying (sprint 8; after packaging)\n        run: |\n          git fetch --no-tags --depth=1 origin +refs/heads/main:refs/remotes/origin/main\n          test "$(git rev-parse refs/remotes/origin/main)" = "${{ github.sha }}"\n', '')),
+    ('late main re-check moved before packaging', lambda s: swap(s, '      - name: Package exactly the verified site for Pages', '      - name: Still the head of main right before deploying')),
+    ('stock Pages artifact name', lambda s: s.replace('          name: github-pages-${{ github.run_attempt }}   # sprint 8: attempt-scoped, so a full re-run never meets an earlier attempt\'s tar\n', '')),
+    ('deploy-pages selects another artifact', lambda s: s.replace('          artifact_name: github-pages-${{ github.run_attempt }}\n', '          artifact_name: github-pages\n')),
     ('read-back continues on error', lambda s: s.replace('      - name: Read the public site back (every file and release.json)\n', '      - name: Read the public site back (every file and release.json)\n        continue-on-error: true\n')),
 ]
 if pages and not vp:
@@ -234,6 +243,7 @@ RMUT = [('rollback on push', lambda s: s.replace('on:\n  workflow_dispatch:', 'o
         ('rollback on any branch', lambda s: s.replace("    if: ${{ github.ref == 'refs/heads/main' }}\n", '')),
         ('rollback deploys another tree', lambda s: s.replace('          path: rel/rollback-site\n', '          path: rel/site\n')),
         ('rollback without read-back', lambda s: s[:s.index('      - name: Read the public site back')]),
+        ('rollback Pages artifact not attempt-scoped', lambda s: s.replace('github-pages-rollback-${{ github.run_attempt }}', 'github-pages')),
         ('rollback by branch push', lambda s: s.replace('        uses: actions/deploy-pages@v4\n', '        uses: peaceiris/actions-gh-pages@v4\n'))]
 if rb and not vr:
     for name, f in RMUT:
@@ -379,6 +389,10 @@ else:
     (pub.dir / 'photos' / 'giza.webp').write_bytes(b'legacy asset changed')
     check(V(f'still-previous --dir {a} --url {pub.url}', work).returncode != 0, 'legacy site: an ordinary asset changed after preparation (index.html and sw.js unchanged): deploy refuses')
     pub.publish(v83_served)
+    def appear(): t = pub.dir / 'rel.tmp'; t.write_text(json.dumps({'schema': 2, 'source_sha': 'x'})); os.replace(t, pub.dir / 'release.json')
+    pub.after_get['sw.js'] = appear   # sw.js is the last file of the scan
+    check(V(f'still-previous --dir {a} --url {pub.url}', work).returncode != 0, 'legacy site: a release record appears during the final scan: deploy refuses (404 required at both ends)')
+    pub.after_get.clear(); pub.publish(v83_served)
     check(V(f'check-served --url {pub.url} --dir {a}/site --identity yes', work).returncode != 0, 'read-back fails when the deployment did not change the served site (e.g. a branch-only write)')
     pub.publish(a / 'site')
     check(V(f'check-served --url {pub.url} --dir {a}/site --identity yes', work).returncode == 0, 'read-back passes once every file and release.json are served')
@@ -424,8 +438,40 @@ else:
     check(V(f'still-previous --dir {a2x} --url {pub.url}', work2).returncode != 0, 'asset changed after preparation under an unchanged release record: deploy refuses')
     pub.publish(a / 'site')
     check(V(f'still-previous --dir {a2x} --url {pub.url}', work2).returncode == 0, 'unchanged served release: deploy may go on')
+    # 3e (sprint 8) a valid record changes run/attempt DURING the final scan (after the record was first read)
+    swapped = forge(a / 'site', base / 'forged-run', run_id='999999', run_attempt='7')
+    def swap_record(): t = pub.dir / 'rel.tmp'; shutil.copy(swapped / 'release.json', t); os.replace(t, pub.dir / 'release.json')
+    pub.after_get['sw.js'] = swap_record
+    check(V(f'still-previous --dir {a2x} --url {pub.url}', work2).returncode != 0, 'served record changes run/attempt during the final scan: deploy refuses (record re-read after the last file)')
+    pub.after_get.clear(); pub.publish(a / 'site')
+    rbx = clone(a, base / 'rb-midscan'); pub.after_get['sw.js'] = swap_record
+    check(V(f'rollback --dir {rbx} {IDARGS(head)} --url {pub.url}', work).returncode != 0, 'rollback: served record changes during its byte scan: refused')
+    pub.after_get.clear(); pub.publish(a / 'site')
+    pub.after_get['sw.js'] = swap_record
+    check(V(f'check-served --url {pub.url} --dir {a}/site --identity yes', work).returncode != 0, 'read-back: record changes during the scan: refused')
+    pub.after_get.clear(); pub.publish(a / 'site')
+    # 3f (sprint 8) an asset changes during the first download of an exact same-build no-op: not reported as already live
+    def mut2(): t = pub.dir / 'photos' / 'g.tmp'; t.write_bytes(b'changed during the no-op check'); os.replace(t, pub.dir / 'photos' / 'giza.webp')
+    pub.after_get['photos/giza.webp'] = mut2
+    r, out = prepare(base, work, head, pub.url)
+    check(blocked(r, 'changed while it was being confirmed') and 'publish=' not in out, 'asset changed during the no-op check: blocked, never "already live"')
+    pub.after_get.clear(); pub.publish(a / 'site')
+    r, out = prepare(base, work, head, pub.url)
+    check(r.returncode == 0 and 'publish=false' in out and 'confirmed twice' in r.stdout, 'a stable exact same-build site is still a clean no-op (confirmed twice)')
     check(V(f'artifact --dir {a2x} {IDARGS(head2, run_="515151", att="2")}', work2).returncode != 0,
           'deploy-only rerun (attempt 2 reusing attempt 1\'s build) fails closed: artifact refused')
+    # 3g (sprint 8) the late main guard (after packaging, right before deploy-pages), executed as written in pages.yml
+    ds = (load(pages).get('jobs') or {}).get('deploy', {}).get('steps') or []
+    up_i = idx(ds, lambda s_: 'actions/upload-pages-artifact' in uses(s_)); dp_i = idx(ds, lambda s_: 'actions/deploy-pages' in uses(s_))
+    late = next((run(s_) for i, s_ in enumerate(ds) if up_i is not None and dp_i is not None and up_i < i < dp_i and 'origin/main' in run(s_)), None)
+    if late:
+        script = late.replace('${{ github.sha }}', '$TESTED')
+        bs_, ws_, hs_ = repo('late-guard-ok'); (bs_ / 'g.sh').write_text(script)
+        ok_run = sh(f'TESTED={hs_} bash -e {bs_ / "g.sh"}', ws_, check_=False).returncode
+        bm_, wm_, hm_ = repo('late-guard-moved', move_main=True); (bm_ / 'g.sh').write_text(script)
+        moved = sh(f'TESTED={hm_} bash -e {bm_ / "g.sh"}', wm_, check_=False).returncode
+        check(ok_run == 0 and moved != 0, f'late main guard as written: passes while the tested SHA is main ({ok_run}), refuses after main moved during packaging ({moved})')
+    else: check(False, 'late main guard after packaging exists')
     # 4 still-previous refuses when the served release changed between build and deploy
     a2 = artifact(work2, base2 / 'art')
     pub.publish(v83_served)
