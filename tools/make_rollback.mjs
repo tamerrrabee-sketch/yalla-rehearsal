@@ -13,7 +13,9 @@ const [oldDist, out] = process.argv.slice(2).map(p => p && resolve(p));
 if (!oldDist || !out) { console.error('usage: node tools/make_rollback.mjs <old dist> <out dir>'); process.exit(2); }
 if (!existsSync(resolve(oldDist, 'index.html'))) throw new Error('not a built app: ' + oldDist);
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-rmSync(out, { recursive: true, force: true }); cpSync(oldDist, out, { recursive: true });
+rmSync(out, { recursive: true, force: true });
+// sprint 6: never carry a .git entry (a worktree pointer) or the old release record into the pair
+cpSync(oldDist, out, { recursive: true, filter: src => { const r = src.slice(oldDist.length).replace(/^[\\/]+/, ''); return r.split(/[\\/]/)[0] !== '.git' && r !== 'release.json'; } });
 const tpl = readFileSync(resolve(ROOT, 'sw.js'), 'utf8');
 const stub = () => ({ self: { registration: { scope: 'https://local.invalid/' }, addEventListener() {} } });   // a fresh context per evaluation
 const base = runInNewContext(tpl + '\nSHELL;', stub());

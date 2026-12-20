@@ -4,28 +4,46 @@ Every stage needs the owner's explicit approval.
 
 **Important: merging (pushing) to `main` automatically starts a publish.** The Pages workflow (`pages.yml`) runs on every push to `main` and on manual dispatch. Approval therefore cannot be only a step in this runbook; it is enforced in the workflow:
 
-- **Both suites, same commit.** The browser suite (`test.yml`) and the database suite (`db-tests.yml`) run on the pushed SHA. `deploy` needs both, both `success`, and `refs/heads/main`. A failed, skipped or cancelled suite, or any other ref, never reaches `deploy`.
-- **Owner approval immediately before publishing.** `deploy` runs in the GitHub environment `production`. **One-time owner setting (not done by this candidate):** Settings → Environments → `production` → *Required reviewers* = the owner, and *Deployment branches* = `main` only. With that set, GitHub pauses every publish (and every rollback) until the owner approves it; the paused run shows the SHA being published. If the environment has no reviewer, the job does not wait, so this setting is a release prerequisite.
-- **Release prerequisites (`tools/release/prepare.sh`).** These run before anything is uploaded or published, and any failure blocks the release:
-  - **Stale guard:** the tested SHA must still be the head of `main`. An older run or rerun cannot publish over a newer commit.
-  - **Previous release:** `git ls-remote` exit 0 means `gh-pages` exists and must be fetched (a fetch error blocks). Exit 2 means it is confirmed absent, which is allowed only with the owner-approved bootstrap policy. Any other result (transport or auth error) blocks.
-  - **Rollback pair:** previous live app + current worker policy (`tools/make_rollback.mjs`), verified by `tools/release/verify.mjs`:
-    - the old `index.html` and entry bundle are byte-identical;
-    - the worker is a `-rb-` worker of the same major version;
-    - the worker is identical to the current policy outside SHELL/VERSION.
-  - **Release manifest** `release-manifest.json` (also published as `release.json`): source SHA, run id and attempt, previous `gh-pages` commit and its source SHA, worker versions, and file digests of the site and the pair.
-- **Upload before publish.** `site`, `rollback-site` and the manifest are uploaded as `release-<sha>-<attempt>` with `if-no-files-found: error`; a failed upload stops the job before publishing. After publishing, the job reads `gh-pages:release.json` back and fails unless it names this SHA.
-- **Deterministic retry.** Rerunning a failed run repeats every check. After a successful publish, a rerun of the same SHA finds it live and publishes nothing. A rerun of an older SHA is refused as stale.
-- **Bootstrap policy (new site only).** The repository variable `YALLA_BOOTSTRAP_POLICY=approved-first-release` is set by the owner **only** for a genuinely new site with no `gh-pages` branch, and removed after that first release. Yalla already has a live site, so it must stay unset here: an absent `gh-pages` then blocks the release instead of silently publishing without a rollback.
+- **Both suites, same commit.** The browser suite (`test.yml`) and the database suite (`db-tests.yml`) run on the pushed SHA. `build` needs both, both `success`, and `refs/heads/main`; `deploy` needs `build` to succeed and to say there is something to publish. A failed, skipped or cancelled suite, or any other ref, never reaches `deploy`.
+- **Supported Pages deployment, never a branch push (sprint 6).** The site is deployed with `actions/upload-pages-artifact` + `actions/deploy-pages`. Nothing writes the `gh-pages` branch any more, and no job can write repository contents. **One-time owner setting:** Settings → Pages → *Source* = **GitHub Actions**. Until then a deployment does not take effect, and the read-back below fails the release instead of reporting success.
+- **Owner approval immediately before deploying.** `deploy` (and `rollback.yml`) run in the GitHub environment `production`. **One-time owner setting (not done by this candidate):** Settings → Environments → `production` → *Required reviewers* = the owner, and *Deployment branches* = `main` only. With that set, GitHub pauses every deploy and every rollback until the owner approves; the paused run shows the SHA. Without a reviewer the job does not wait, so this setting is a release prerequisite.
+- **Identity = what is served.** The public URL is `https://<owner>.github.io/<repo>/`; the optional repository variable `YALLA_PAGES_URL` overrides it, for example for a custom domain. Every deployed site carries `release.json` with:
+  - repository, source SHA, run id and attempt;
+  - the previous served release;
+  - the full file list (path → sha256) and digest;
+  - the worker policy that made its rollback pair.
+- **Release prerequisites (`tools/release/prepare.sh`, build job).** Any failure blocks the release:
+  - **Stale guard:** the tested SHA must still be the head of `main`.
+  - **Previous release = the served one:**
+    - **Release record served:** every file it lists is downloaded from the public site and checked; any difference blocks.
+    - **No record served (the current legacy site, first release under this flow):** every file on the `gh-pages` branch must match the served bytes, otherwise blocked ("branch tip is not what is served").
+    - **Nothing served and no branch:** only with the bootstrap policy.
+    - **Network, auth or HTTP errors:** block.
+  - **Rollback pair:** the previous served app plus the current worker policy (`tools/make_rollback.mjs`; no hidden files, no `.git`, no old record). The old files are byte-identical apart from `sw.js`, and the `-rb-` worker of the same major version is made from the current policy, whose hash is recorded.
+  - **Already live:** if the served record is this SHA (not a rollback) and every file verified, the run publishes nothing. A matching label with different bytes blocks instead.
+- **Artifact.** `site`, `rollback-site` and the manifest are uploaded as `release-<sha>-<attempt>` with `include-hidden-files: true` and `if-no-files-found: error`.
+- **Deploy job.** In order:
+  1. Re-check that `main` has not moved since approval.
+  2. Download this run's own artifact and verify it: repository, source, run and attempt must match exactly, and the site and pair must match their digests and file list.
+  3. Re-check that the previous release is still the one served.
+  4. Deploy exactly the verified `rel/site`.
+  5. Read the public site back from the deployment URL. Every file and `release.json` must match, with retries for up to about 10 minutes; otherwise the release fails.
+- **Deterministic retry.** Rerunning repeats every check. A served release is a no-op, and an older SHA is refused as stale.
+- **Bootstrap policy (new site only).** The repository variable `YALLA_BOOTSTRAP_POLICY=approved-first-release` is accepted only when nothing is served and no `gh-pages` branch exists. The owner removes it after that first release. Yalla already has a live site, so it must stay unset: a served site with no record and no branch is always blocked.
 
-`tests/release_gate_check.py` checks all of this without running a workflow. It evaluates the `deploy` condition for every ref/result combination and rejects 22 rule-breaking mutations of the workflows. It also runs `prepare.sh` and `verify.mjs` against throw-away git repositories for:
-- fetch, transport and auth errors;
-- absent `gh-pages`, with and without the policy;
-- a stale rerun;
-- an invalid pair;
-- an empty site;
-- an already-live rerun;
-- the rollback refusals.
+`tests/release_gate_check.py` checks all of this without running a workflow:
+- **Workflow rules:** it evaluates the build and deploy conditions for every ref/result combination and rejects 30 Pages and 8 rollback mutations.
+- **Throw-away runs:** it runs `prepare.sh` and `verify.mjs` against throw-away git repositories and a loopback web server that plays the public site. Cases:
+  - a branch tip that is not what is served;
+  - served records;
+  - read-back after a real deploy, and after a branch-only write;
+  - already-live, including changed bytes;
+  - artifact identity and lossy or hidden-file artifacts;
+  - still-previous;
+  - bootstrap;
+  - transport, auth and fetch errors;
+  - stale runs and invalid pairs;
+  - the full rollback contract, including recorded-policy compatibility.
 
 ## 0. Review branch (now)
 - An independent retest of the exact SHA must pass.
@@ -58,13 +76,14 @@ Every stage needs the owner's explicit approval.
 5. Tell users to close and reopen the app (or tap "Update now").
 
 ## 3. Rollback (if needed; owner approval)
-- **App, recorded pair (preferred):** Actions → *Roll back the web app (owner approved)* → Run workflow on `main` with `source_sha`, `run_id` and `run_attempt` of the live release. The workflow is manual only and waits for the owner's approval in `production`. It publishes nothing unless `verify.mjs rollback` confirms all of these:
-  - the artifact's manifest names that SHA;
-  - that SHA is the one live now (`gh-pages:release.json`), and the live site is not already a rollback;
-  - the pair's files and worker hash are unchanged since they were recorded;
-  - the pair is a valid `-rb-` pair built from the current worker policy.
+- **App, recorded pair (preferred):** Actions → *Roll back the web app (owner approved)* → Run workflow on `main` with `source_sha`, `run_id` and `run_attempt` of the served release. The workflow is manual only and waits for the owner's approval in `production`. It deploys nothing unless `verify.mjs rollback` confirms all of these:
+  - the downloaded artifact's manifest names exactly this repository, source, run and attempt;
+  - its site and pair match their digests and file list;
+  - the **served** `release.json` is that very release (same repository, source, run, attempt and site digest) and not already a rollback;
+  - every served file equals the recorded site;
+  - the pair is a valid `-rb-` pair under the worker policy **recorded** for it, so a later change on `main` does not invalidate it.
 
-  It then publishes `rollback-site` with a `release.json` marking `rollback_of`.
+  It then deploys exactly `rel/rollback-site`, with a `release.json` marking `rollback_of` and the rollback's full file list, and reads every file back from the public site.
 - **App, source-revert path:** use this when there is no recorded pair (a bootstrap release, an expired 90-day artifact, or a refused verification). Run `git revert <release>` on a branch, review it, and merge it to `main`. The normal gate then runs: both suites, owner approval, a fresh pair and a fresh manifest. Never republish an old `sw.js` (`docs/ROLLBACK.md`).
 - **Database:** keep the schema. The chat migrations are additive and the older functions are unchanged. Do **not** run `20261221_01_chat_client_ids.down.sql` as an app rollback; it refuses unless explicitly confirmed, and archives references first.
 
@@ -73,12 +92,17 @@ Every stage needs the owner's explicit approval.
 - Confirm signing, artifact versions and store approval separately.
 
 ## 5. Rollback rehearsal (before the first gated release; owner approval; no live site touched)
-Rehearse in a **fork or a throw-away repository** with Pages on and its own `production` environment, never on `tamerrrabee-sketch/yalla-app`:
-1. Set the owner (or a test reviewer) as the required reviewer on `production`. Set `YALLA_BOOTSTRAP_POLICY=approved-first-release` once, push release A, approve it, then unset the variable.
-2. Push release B and approve it. Check that the run uploaded `release-<B>-1`, that the manifest names A as `previous.source_sha`, and that the published `release.json` names B.
-3. Re-run B's deploy job: it must say "already live" and publish nothing.
-4. Push C, then re-run B's deploy: it must be refused as stale. Do not approve C yet; reject it.
-5. Run *Roll back the web app* with B's SHA, run id and attempt, and approve. The site must serve A's entry bundle with a `yalla-vNN-rb-…` worker. An open tab on B must keep working offline, then update.
+Rehearse in a **fork or a throw-away repository** with Pages source = GitHub Actions and its own `production` environment, never on `tamerrrabee-sketch/yalla-app`:
+1. Set a required reviewer on `production`. Set `YALLA_BOOTSTRAP_POLICY=approved-first-release` once, push release A, approve it, check the read-back step passed, then unset the variable.
+2. Push release B and approve it. Check:
+   - the artifact `release-<B>-1` was uploaded;
+   - `previous.mode=served-manifest` names A's source, run and attempt;
+   - the public `release.json` names B and the read-back passed.
+3. Re-run B's build job: it must say "already live" and deploy nothing.
+4. Push C, then re-run B: it must be refused as stale. Reject C's approval.
+5. Run *Roll back the web app* with B's SHA, run id and attempt, and approve.
+   - The public site must serve A's entry bundle with a `yalla-vNN-rb-…` worker and `rollback_of=B`.
+   - An open tab on B must keep working offline, then update.
 6. Run the rollback again: it must be refused (the live site is already a rollback).
-7. Recover by source revert: revert the rollback cause, merge, approve. Confirm the new manifest names the rollback as the previous release.
-8. Record run ids, SHAs, worker versions and screenshots in the release notes. Delete the fork's Pages site afterwards.
+7. Recover by source revert through the normal gate. The new manifest must name the served rollback as its previous release.
+8. Record run ids, SHAs, worker versions and screenshots. Delete the fork's Pages site afterwards.

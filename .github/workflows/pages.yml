@@ -1,15 +1,17 @@
 # Publishes the app to GitHub Pages (free). IMPORTANT: a push (merge) to `main` IS an automatic publish trigger.
-# Sprint 5 release prerequisites, all enforced here, not only in the runbook:
+# Sprint 6: identity is what is SERVED, deployed with the supported Pages artifact flow (upload-pages-artifact +
+# deploy-pages; owner setting: Pages source = "GitHub Actions"), never by pushing a branch.
 #   - EVERY publish path (push to main, manual dispatch) first runs the browser suite (test.yml) and the database suite
-#     (db-tests.yml) on this same commit; deploy needs both, both `success`, and refs/heads/main;
-#   - the deploy job runs in the `production` environment: with required reviewers set on that environment (owner
-#     setting, docs/RELEASE_RUNBOOK.md) GitHub holds the job until the owner approves, immediately before publishing;
-#   - tools/release/prepare.sh blocks the release on a stale rerun (tested SHA no longer main's head), any
-#     transport/auth error reading the previous release, an unexpectedly absent previous release (a genuinely new site
-#     needs the owner-approved bootstrap policy variable), an invalid app/worker rollback pair, or a failed verification;
-#   - the release, its rollback pair and the verified release manifest (run id/attempt, source SHA, previous gh-pages
-#     commit and source, worker versions, digests) are uploaded BEFORE publishing; an empty or failed upload blocks it;
-#   - a rerun after a successful publish is a deterministic no-op ("already live").
+#     (db-tests.yml) on this same commit; build needs both, both `success`, and refs/heads/main;
+#   - build: tools/release/prepare.sh blocks on a stale run, transport/auth errors, a previous release it cannot verify
+#     against the SERVED bytes (served release record, or for the legacy site every gh-pages file against the served
+#     copy), an absent site without the owner-approved bootstrap policy, or an invalid pair; it writes the verified
+#     manifest (repository, source, run, attempt, previous served identity, file lists, digests, worker policy); a
+#     rerun of the release already served (every file verified) is a no-op. The release artifact keeps hidden files.
+#   - deploy (environment `production`: with required reviewers the owner approves immediately before deploying):
+#     re-checks that main has not moved and the previous release is still the one served, downloads the release
+#     artifact and verifies it against its manifest (this run, this attempt), deploys exactly that verified site, then
+#     reads the public site back: every file and release.json must match, or the release fails.
 # Rolling back is the separate, manually started, environment-gated workflow rollback.yml.
 name: Deploy app to GitHub Pages
 on:
@@ -30,14 +32,15 @@ jobs:
   database-tests:
     uses: ./.github/workflows/db-tests.yml
 
-  deploy:
+  build:
     needs: [browser-tests, database-tests]
     if: ${{ github.ref == 'refs/heads/main' && needs.browser-tests.result == 'success' && needs.database-tests.result == 'success' }}
     runs-on: ubuntu-latest
-    environment: production   # owner approval gate (required reviewers on the environment)
     timeout-minutes: 30
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      publish: ${{ steps.prep.outputs.publish }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -77,13 +80,13 @@ jobs:
           grep -q "const VERSION = 'yalla-v" web/dist/sw.js
           grep -Eq 'index-[A-Za-z0-9_-]+\.js' web/dist/sw.js || { echo "bundle not precached in sw.js"; exit 1; }
           mkdir -p site
-          cp -r web/dist/. site/
-          touch site/.nojekyll
+          cp -r web/dist/. site/   # sprint 6: Actions deployment (no Jekyll, no hidden marker file); the tree is exactly what is served
 
-      - name: Release prerequisites (stale guard, previous release, rollback pair, verified manifest)
+      - name: Release prerequisites (stale guard, served previous release, rollback pair, verified manifest)
         id: prep
         env:
           YALLA_BOOTSTRAP_POLICY: ${{ vars.YALLA_BOOTSTRAP_POLICY }}
+          PAGES_URL: ${{ vars.YALLA_PAGES_URL }}
         run: bash tools/release/prepare.sh
 
       - name: Keep the release, its rollback pair and the manifest
@@ -95,22 +98,60 @@ jobs:
             site
             rollback-site
             release-manifest.json
+          include-hidden-files: true
           if-no-files-found: error
           retention-days: 90
           overwrite: false
 
-      - name: Publish to the gh-pages branch
-        if: steps.prep.outputs.publish == 'true'
-        uses: peaceiris/actions-gh-pages@v4
+  deploy:
+    needs: [build]
+    if: ${{ github.ref == 'refs/heads/main' && needs.build.result == 'success' && needs.build.outputs.publish == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment:
+      name: production   # owner approval gate (required reviewers on the environment)
+      url: ${{ steps.deployment.outputs.page_url }}
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
         with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          publish_dir: ./site
-          publish_branch: gh-pages
-          force_orphan: true
+          ref: ${{ github.sha }}
+          fetch-depth: 1
 
-      - name: Confirm the published release is this commit
-        if: steps.prep.outputs.publish == 'true'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Still the head of main (no stale deploy after approval)
         run: |
-          git fetch --no-tags --depth=1 origin +refs/heads/gh-pages:refs/remotes/origin/gh-pages
-          git show refs/remotes/origin/gh-pages:release.json > published.json
-          node -e 'const m=require("./published.json");if(m.source_sha!==process.env.GITHUB_SHA){console.error("published "+m.source_sha);process.exit(1)}'
+          git fetch --no-tags --depth=1 origin +refs/heads/main:refs/remotes/origin/main
+          test "$(git rev-parse refs/remotes/origin/main)" = "${{ github.sha }}"
+
+      - name: Download the release recorded by this run
+        uses: actions/download-artifact@v4
+        with:
+          name: release-${{ github.sha }}-${{ github.run_attempt }}
+          path: rel
+
+      - name: Verify the downloaded release and that the previous release is still served
+        env:
+          PAGES_URL: ${{ vars.YALLA_PAGES_URL }}
+        run: |
+          U="${PAGES_URL:-https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}/}"
+          node tools/release/verify.mjs artifact --dir rel --source "${{ github.sha }}" --run "${{ github.run_id }}" --attempt "${{ github.run_attempt }}" --repo "${{ github.repository }}"
+          node tools/release/verify.mjs still-previous --dir rel --url "$U"
+
+      - name: Package exactly the verified site for Pages
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: rel/site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+      - name: Read the public site back (every file and release.json)
+        run: node tools/release/verify.mjs check-served --url "${{ steps.deployment.outputs.page_url }}" --dir rel/site --identity yes --tries 30 --wait 20

@@ -1,16 +1,20 @@
-# Sprint 5 gated rollback. Manual only (no push/schedule trigger), runs in the `production` environment (owner
-# approval), and publishes nothing unless tools/release/verify.mjs confirms that:
-#   - the artifact is the release-<sha>-<attempt> of the given run and its manifest names that source SHA;
-#   - that release is the one live now (gh-pages release.json), and it is not already a rollback;
-#   - the rollback tree is unchanged since it was recorded (digest + worker hash) and is a valid '-rb-' pair built from
-#     the current worker policy (bootstrap releases have no pair: the source-revert path applies, RELEASE_RUNBOOK.md).
+# Sprint 6 gated rollback. Manual only (no push/schedule trigger), main only, environment `production` (owner
+# approval), deployed with the supported Pages artifact flow. Publishes nothing unless tools/release/verify.mjs
+# confirms that:
+#   - the downloaded artifact's manifest names exactly this repository, source SHA, run id and run attempt, and its
+#     site and rollback trees match the recorded digests and file list;
+#   - that release is the one served now: the served release.json has the same repository/source/run/attempt/site
+#     digest, is not already a rollback, and every served file equals the recorded site;
+#   - the pair is a valid '-rb-' pair under the worker policy RECORDED in the manifest (bootstrap releases have no
+#     pair: use the source-revert path in docs/RELEASE_RUNBOOK.md).
+# After deploying, every served file and the new release.json must read back, or the rollback fails.
 name: Roll back the web app (owner approved)
 
 on:
   workflow_dispatch:
     inputs:
       source_sha:
-        description: Full SHA of the live release to roll back
+        description: Full SHA of the served release to roll back
         required: true
       run_id:
         description: Run id of the Deploy run that published it
@@ -31,11 +35,15 @@ jobs:
   rollback:
     if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
-    environment: production
-    timeout-minutes: 15
+    timeout-minutes: 30
+    environment:
+      name: production
+      url: ${{ steps.deployment.outputs.page_url }}
     permissions:
-      contents: write
+      contents: read
       actions: read
+      pages: write
+      id-token: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -49,17 +57,19 @@ jobs:
           name: release-${{ inputs.source_sha }}-${{ inputs.run_attempt }}
           run-id: ${{ inputs.run_id }}
           github-token: ${{ github.token }}
-          path: artifact
-      - name: Read the live release
+          path: rel
+      - name: Verify the release, the served site and the rollback pair
+        env:
+          PAGES_URL: ${{ vars.YALLA_PAGES_URL }}
         run: |
-          git fetch --no-tags --depth=1 origin +refs/heads/gh-pages:refs/remotes/origin/gh-pages
-          mkdir live && git show refs/remotes/origin/gh-pages:release.json > live/release.json
-      - name: Verify the rollback pair against the manifest and the live site
-        run: node tools/release/verify.mjs rollback --artifact artifact --source "${{ inputs.source_sha }}" --live live
-      - name: Publish the rollback pair
-        uses: peaceiris/actions-gh-pages@v4
+          U="${PAGES_URL:-https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}/}"
+          node tools/release/verify.mjs rollback --dir rel --source "${{ inputs.source_sha }}" --run "${{ inputs.run_id }}" --attempt "${{ inputs.run_attempt }}" --repo "${{ github.repository }}" --url "$U"
+      - name: Package exactly the verified rollback pair for Pages
+        uses: actions/upload-pages-artifact@v3
         with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          publish_dir: ./artifact/rollback-site
-          publish_branch: gh-pages
-          force_orphan: true
+          path: rel/rollback-site
+      - name: Deploy the rollback to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+      - name: Read the public site back (every file and release.json)
+        run: node tools/release/verify.mjs check-served --url "${{ steps.deployment.outputs.page_url }}" --dir rel/rollback-site --identity yes --tries 30 --wait 20
