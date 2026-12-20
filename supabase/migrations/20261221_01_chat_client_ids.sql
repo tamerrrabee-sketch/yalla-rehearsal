@@ -5,8 +5,9 @@
 --
 -- What it adds (nothing existing changes, so it is safe to run more than once and easy to roll back):
 --   support_messages.client_id uuid, unique per thread when present
---   send_team_message(p_body, p_topic, p_client_id)  visitor send; repeating the same p_client_id stores nothing new
---   team_reply(p_user, p_body, p_client_id)           team reply; same rule
+--   send_team_message(p_body, p_topic, p_client_id)  visitor send; repeating the same p_client_id stores nothing new;
+--                                                    'unknown' (nothing stored) while the references are not intact
+--   team_reply(p_user, p_body, p_client_id)           team reply; same rules
 --   my_message_status(p_client_id)                    'ok:<id>' if this visitor's message with that reference exists, else 'missing'
 --   team_reply_status(p_user, p_client_id)            the same for a team reply in a thread (admins only)
 -- The two-argument functions stay as they are for older app versions.
@@ -22,8 +23,13 @@
 --     mismatch, a missing ledger, or an earlier 'lost' keeps the state 'lost' (sticky); the status functions then answer
 --     'unknown' (never 'missing') for references they cannot find, so no client resends an attempt whose identity is
 --     unknown. Only public.chat_identity_recover() (database owner only, run by hand) can clear 'lost', and only by
---     verification: from the live column if the column was never lost, otherwise only once the ledger again matches the
---     original baseline (e.g. missing mappings restored from a backup).
+--     verification: from the live column only if it is the same column the ledger was verified against (same attnum,
+--     never recorded lost, agreeing with every recorded mapping), otherwise only once the ledger again matches the
+--     original baseline (e.g. missing mappings restored from a backup). A column found absent at any re-apply, also
+--     one made while already 'lost', is recorded as lost (sprint 6).
+--   * Sprint 6: while not intact, the reference-bearing writes store nothing for an unmatched reference and answer
+--     'unknown' (an exact stored match still answers 'ok:<id>'), so no client or direct call can duplicate a message
+--     whose link was lost. The two-argument functions are unchanged for older app versions.
 -- Staging plan: docs/CHAT_MIGRATION_RUNBOOK.md (one transaction, locks, optional prebuilt index, ledger checks,
 -- PostgREST discovery of the old and new functions).
 begin;
@@ -41,6 +47,7 @@ alter table public.chat_identity_state add column if not exists n bigint;       
 alter table public.chat_identity_state add column if not exists agg bigint;          -- baseline: sum of row hashes mod 2^62
 alter table public.chat_identity_state add column if not exists col_lost boolean not null default false;   -- lost while the column was gone
 alter table public.chat_identity_state add column if not exists note text;
+alter table public.chat_identity_state add column if not exists col_attnum smallint;   -- sprint 6: the exact column the ledger was verified against
 alter table public.chat_client_id_archive enable row level security;
 alter table public.chat_identity_state enable row level security;
 revoke all on public.chat_client_id_archive, public.chat_identity_state from public, anon, authenticated;
@@ -54,6 +61,11 @@ create or replace function public.chat_ledger_now(out n bigint, out agg bigint, 
          (select count(*) from public.chat_client_id_archive a join public.support_messages m on m.id = a.message_id
            where m.thread_user <> a.thread_user or m.sender <> a.sender) $$;   -- mappings whose message exists but does not match
 revoke all on function public.chat_ledger_now() from public, anon, authenticated;
+-- Sprint 6: identity of the live client_id column. A dropped and re-created column gets a new attnum, so a recreated
+-- (and therefore incomplete) column can never pass for the column the ledger was verified against.
+create or replace function public.chat_col_attnum() returns smallint language sql stable security definer set search_path = public as $$
+  select attnum from pg_attribute where attrelid = 'public.support_messages'::regclass and attname = 'client_id' and not attisdropped $$;
+revoke all on function public.chat_col_attnum() from public, anon, authenticated;
 
 -- Keeps the ledger in step with the messages. Uses to_jsonb so it never fails if the column is absent.
 create or replace function public.chat_ids_track_ins() returns trigger language plpgsql security definer set search_path = public as $$
@@ -91,7 +103,7 @@ begin
       insert into public.chat_client_id_archive (message_id, thread_user, sender, client_id)
         select id, thread_user, sender, client_id from public.support_messages where client_id is not null on conflict do nothing;
       select * into l from public.chat_ledger_now();
-      update public.chat_identity_state set n = l.n, agg = l.agg where id = 1;
+      update public.chat_identity_state set n = l.n, agg = l.agg, col_attnum = public.chat_col_attnum() where id = 1;
     end if;
   else
     -- put archived references back on their own messages (same id, thread and sender only)
@@ -101,7 +113,10 @@ begin
     select count(*) into extra from public.support_messages m left join public.chat_client_id_archive a on a.message_id = m.id
       where m.client_id is not null and (a.message_id is null or a.client_id <> m.client_id);
     if st.state = 'lost' then
-      update public.chat_identity_state set at = now(), note = coalesce(note, '') || ' | re-applied while lost' where id = 1;   -- sticky
+      -- sticky; sprint 6: a column absent at this re-apply is recorded as lost too, so recovery never trusts the column
+      -- recreated here (it holds only what the possibly incomplete ledger could restore)
+      update public.chat_identity_state set col_lost = col_lost or not had_col, at = now(),
+        note = coalesce(note, '') || case when had_col then ' | re-applied while lost' else ' | re-applied while lost; column was absent' end where id = 1;
     elsif l.n is distinct from st.n or l.agg is distinct from st.agg or l.bad > 0 or extra > 0 then
       update public.chat_identity_state set state = 'lost', col_lost = col_lost or not had_col, at = now(),
         note = format('re-apply: ledger %s/%s vs baseline %s/%s, %s bad mappings, %s unrecorded', l.n, l.agg, st.n, st.agg, l.bad, extra) where id = 1;
@@ -110,7 +125,8 @@ begin
       -- stored message any more: drop them from the ledger and the baseline together.
       with gone as (delete from public.chat_client_id_archive a where not exists (select 1 from public.support_messages m where m.id = a.message_id) returning *)
       select count(*), coalesce(sum(public.chat_id_hash(message_id, thread_user, sender, client_id)), 0) % 4611686018427387904 into l.n, l.agg from gone;
-      update public.chat_identity_state set state = 'intact', n = n - l.n, agg = (agg - l.agg + 4611686018427387904) % 4611686018427387904, at = now(), note = null where id = 1;
+      update public.chat_identity_state set state = 'intact', n = n - l.n, agg = (agg - l.agg + 4611686018427387904) % 4611686018427387904,
+        col_attnum = public.chat_col_attnum(), at = now(), note = null where id = 1;
     end if;
   end if;
 end $mig$;
@@ -129,19 +145,25 @@ revoke all on function public.chat_ids_intact() from public, anon, authenticated
 
 -- Explicit, verified recovery (database owner only; never called by the app). Returns what it did.
 create or replace function public.chat_identity_recover() returns text language plpgsql security definer set search_path = public as $$
-declare st public.chat_identity_state%rowtype; l record; has_col boolean;
+declare st public.chat_identity_state%rowtype; l record; has_col boolean; contradicted bigint;
 begin
   select * into st from public.chat_identity_state where id = 1 for update;
   if st.id is null then return 'no ledger state: restore the database from a backup'; end if;
   if st.state <> 'lost' then return 'nothing to recover: ' || st.state; end if;
   has_col := exists (select 1 from information_schema.columns where table_schema = 'public' and table_name = 'support_messages' and column_name = 'client_id');
-  if has_col and not st.col_lost then
+  -- Sprint 6: the live column is trusted only if it is the very column the ledger was verified against (same attnum,
+  -- never recorded lost) and it agrees with every recorded mapping whose message still exists.
+  if has_col then
+    select count(*) into contradicted from public.chat_client_id_archive a join public.support_messages m on m.id = a.message_id
+      where m.thread_user = a.thread_user and m.sender = a.sender and m.client_id is distinct from a.client_id;
+  end if;
+  if has_col and not st.col_lost and st.col_attnum is not null and st.col_attnum = public.chat_col_attnum() and contradicted = 0 then
     -- the live column was never lost: it is the truth for every surviving message; rebuild the ledger from it
     delete from public.chat_client_id_archive a where not exists (select 1 from public.support_messages m where m.id = a.message_id and m.client_id = a.client_id and m.thread_user = a.thread_user and m.sender = a.sender);
     insert into public.chat_client_id_archive (message_id, thread_user, sender, client_id)
       select id, thread_user, sender, client_id from public.support_messages where client_id is not null on conflict (message_id) do nothing;
     select * into l from public.chat_ledger_now();
-    update public.chat_identity_state set state = 'intact', n = l.n, agg = l.agg, at = now(), note = 'recovered from the live column' where id = 1;
+    update public.chat_identity_state set state = 'intact', n = l.n, agg = l.agg, at = now(), note = 'recovered from the live column' where id = 1;   -- same column: col_attnum unchanged
     return 'recovered from the live column: ' || l.n || ' references';
   end if;
   if st.n is null then return 'still lost: no baseline to verify against; restore from a backup'; end if;
@@ -153,7 +175,7 @@ begin
   if has_col then
     update public.support_messages m set client_id = a.client_id from public.chat_client_id_archive a
       where m.id = a.message_id and m.thread_user = a.thread_user and m.sender = a.sender and m.client_id is null;
-    update public.chat_identity_state set state = 'intact', col_lost = false, at = now(), note = 'recovered: ledger matches the original baseline' where id = 1;
+    update public.chat_identity_state set state = 'intact', col_lost = false, col_attnum = public.chat_col_attnum(), at = now(), note = 'recovered: ledger matches the original baseline' where id = 1;
     return 'recovered: ledger matches the original baseline; references restored';
   end if;
   update public.chat_identity_state set state = 'removed', col_lost = false, at = now(), note = 'recovered: ledger matches; re-apply the migration' where id = 1;
@@ -172,6 +194,9 @@ begin
   select id into v_id from public.support_messages where thread_user = auth.uid() and client_id = p_client_id and sender = 'visitor';
   if v_id is not null then return 'ok:' || v_id; end if;
   if exists (select 1 from public.support_messages where thread_user = auth.uid() and client_id = p_client_id) then return 'bad_client_id'; end if;
+  -- sprint 6: while the references are not intact an unmatched reference may belong to a stored message whose link was
+  -- lost; storing it again could duplicate it, so nothing is stored or notified until a verified recovery
+  if not public.chat_ids_intact() then return 'unknown'; end if;
   if char_length(v) < 1 then return 'empty'; end if;
   if char_length(v) > 1000 then return 'too_long'; end if;
   if coalesce(p_topic, '') not in ('general', 'trip', 'booking', 'medical', 'safety') then return 'bad_topic'; end if;
@@ -207,6 +232,7 @@ begin
   select id into v_id from public.support_messages where thread_user = p_user and client_id = p_client_id and sender = 'team';
   if v_id is not null then return 'ok:' || v_id; end if;
   if exists (select 1 from public.support_messages where thread_user = p_user and client_id = p_client_id) then return 'bad_client_id'; end if;
+  if not public.chat_ids_intact() then return 'unknown'; end if;   -- sprint 6: same rule as send_team_message
   if char_length(v) < 1 then return 'empty'; end if;
   if char_length(v) > 1000 then return 'too_long'; end if;
   select topic into v_topic from public.support_messages where thread_user = p_user order by created_at desc limit 1;

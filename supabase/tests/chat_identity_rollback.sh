@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sprints 4-5: chat message references across rollback/removal cycles on a POPULATED database (650 earlier rows).
+# Sprints 4-6: chat message references across rollback/removal cycles on a POPULATED database (650 earlier rows).
 # Each scenario starts from a fresh copy in which a visitor message and a team reply were committed with references
 # whose answers were "lost". Statuses are checked for BOTH roles; whenever a status is "ok" the original reference is
 # retried and must return the original row with no new row, audit entry or notification.
@@ -13,6 +13,13 @@
 #   F  one mapping missing while the column is live -> removal records 'lost' and refuses; recovery from the live column
 #   G  removal repeated before re-apply with a mapping missing -> second removal refused; re-apply -> 'lost'
 #   H  a failure late in re-apply rolls the whole re-apply back; re-apply after fixing it succeeds
+#   I  (sprint 6) visitor mapping missing, loss detected while the column is live, THEN the column is lost and the
+#      migration re-applied: column loss recorded, recovery refuses (no rebaseline from the recreated column), the
+#      original-reference retry stores nothing; after restoring the mapping, recovery gives back the original rows
+#   J  the same with the team mapping missing
+#   K  direct reference-bearing calls while lost: unmatched (old or new) references store nothing and notify nobody
+#      ('unknown'); an exact stored match still answers with its original row
+#   L  column dropped and re-created by hand (no migration) while lost: recovery does not trust the new column
 # The older two-argument functions are checked to work after every scenario.
 # Fail-before: OLD_REF=<commit> runs the same steps with that commit's migration and removal script.
 # Usage: PGHOST=/tmp PGPORT=54329 PGUSER=postgres bash supabase/tests/chat_identity_rollback.sh
@@ -127,6 +134,50 @@ expect "H all-or-nothing: column absent" "$($P -c "select count(*) from informat
 expect "H all-or-nothing: state unchanged" "$(state)" "removed"
 $P -c "alter table public.schema_migrations drop constraint h_block" >/dev/null 2>&1
 apply; expect "H state" "$(state)" "intact"; expect "H visitor status" "$(vstat)" "$IDV"; expect "H team status" "$(tstat)" "$IDT"; retries_ok H; legacy_ok H
+
+colost() { $P -c "select col_lost from public.chat_identity_state" 2>/dev/null; }
+baseline() { $P -c "select n || '/' || agg from public.chat_identity_state" 2>/dev/null; }
+vsend() { asv "select public.send_team_message('Is Karnak open tonight?', 'trip', '$1')"; }
+tsend() { ast "select public.team_reply('$V', 'Yes, until 21:00.', '$1')"; }
+later_loss() {   # $1 label, $2 missing reference, $3 role of the missing reference (v|t)
+  fresh "$1 $3 mapping missing, loss seen with a live column, then the column is lost"
+  local B0; B0=$(baseline)
+  $P -c "create table public.lm_backup as select * from public.chat_client_id_archive where client_id = '$2'" -c "delete from public.chat_client_id_archive where client_id = '$2'" >/dev/null 2>&1
+  if remove; then bad "$1 removal ran with a mismatched ledger"; else ok "$1 removal refused"; fi
+  expect "$1 loss recorded with the column live" "$(state)/$(colost)" "lost/f"
+  $P -c "alter table public.support_messages drop column client_id cascade" >/dev/null 2>&1
+  apply
+  expect "$1 still lost; the column loss is recorded" "$(state)/$(colost)" "lost/t"
+  if [[ $3 == v ]]; then expect "$1 affected visitor status" "$(vstat)" "unknown"; expect "$1 other (team) status" "$(tstat)" "$IDT"
+  else expect "$1 affected team status" "$(tstat)" "unknown"; expect "$1 other (visitor) status" "$(vstat)" "$IDV"; fi
+  expect "$1 recovery refuses (no rebaseline from the recreated column)" "$($P -c "select left(public.chat_identity_recover(), 10)" 2>/dev/null)" "still lost"
+  expect "$1 original baseline unchanged" "$(baseline)" "$B0"
+  if [[ $3 == v ]]; then expect "$1 visitor original-reference retry stores nothing" "$(vsend $A)" "unknown"; expect "$1 exact team match still answers" "$(tsend $B)" "$IDT"
+  else expect "$1 team original-reference retry stores nothing" "$(tsend $B)" "unknown"; expect "$1 exact visitor match still answers" "$(vsend $A)" "$IDV"; fi
+  expect "$1 nothing new while unknown (rows/notifications/audit)" "$(counts)" "$C0"
+  $P -c "insert into public.chat_client_id_archive select * from public.lm_backup" >/dev/null 2>&1
+  expect "$1 recovery after restoring the mapping from a backup" "$($P -c "select left(public.chat_identity_recover(), 9)" 2>/dev/null)" "recovered"
+  expect "$1 state" "$(state)/$(colost)" "intact/f"; expect "$1 visitor status: original row" "$(vstat)" "$IDV"; expect "$1 team status: original row" "$(tstat)" "$IDT"
+  retries_ok "$1"; legacy_ok "$1"; }
+later_loss I "$A" v
+later_loss J "$B" t
+
+fresh "K direct reference-bearing calls while lost"
+$P -c "alter table public.support_messages drop column client_id cascade" -c "delete from public.chat_client_id_archive" >/dev/null 2>&1
+apply; expect "K state" "$(state)" "lost"
+expect "K visitor original reference" "$(vsend $A)" "unknown"; expect "K team original reference" "$(tsend $B)" "unknown"
+expect "K visitor new reference" "$(vsend cccccccc-1111-4111-8111-00000000c1d3)" "unknown"; expect "K team new reference" "$(tsend dddddddd-1111-4111-8111-00000000c1d4)" "unknown"
+expect "K statuses stay unknown" "$(vstat)/$(tstat)" "unknown/unknown"
+expect "K nothing stored, notified or audited" "$(counts)" "$C0"
+legacy_ok K
+
+fresh "L column dropped and re-created by hand while lost"
+$P -c "delete from public.chat_client_id_archive where client_id = '$A'" >/dev/null 2>&1
+remove; expect "L lost with the column live" "$(state)/$(colost)" "lost/f"
+$P -c "alter table public.support_messages drop column client_id cascade" -c "alter table public.support_messages add column client_id uuid" \
+   -c "update public.support_messages m set client_id = a.client_id from public.chat_client_id_archive a where m.id = a.message_id" >/dev/null 2>&1
+expect "L recovery does not trust a re-created column" "$($P -c "select left(public.chat_identity_recover(), 10)" 2>/dev/null)" "still lost"
+expect "L visitor stays unknown" "$(vstat)" "unknown"; expect "L nothing new" "$(counts)" "$C0"
 
 psql -X -q -U postgres -d postgres -c "drop database if exists $DB" -c "drop database if exists $TPL" >/dev/null 2>&1
 if [[ $FAILS -gt 0 ]]; then echo "CHAT ID ROLLBACK: $FAILS FAILED"; exit 1; fi
