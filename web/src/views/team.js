@@ -22,7 +22,7 @@ const putDraft = (v, a) => { try { if (v) sessionStorage.setItem(dKey(a), v); el
 // taken as proof that an attempt arrived: with references the server answers for that exact attempt; without them
 // (older backend, 'legacy') the person decides after looking at the conversation.
 const getPend = () => { try { const v = JSON.parse(sessionStorage.getItem(pKey()) || 'null'); return v && typeof v.body === 'string' ? { ...v, cid: v.cid || null, legacy: !!v.legacy || !v.cid, state: v.manual ? 'manual' : 'unconfirmed' } : null; } catch (_) { return null; } };   // a note from an older version has no reference: the person decides
-const pendJson = v => JSON.stringify({ body: v.body, cid: v.cid, legacy: !!v.legacy, manual: v.state === 'manual', partial: !!v.partial, at: v.at });
+const pendJson = v => JSON.stringify({ body: v.body, cid: v.cid, legacy: !!v.legacy, manual: v.state === 'manual', partial: !!v.partial, capped: !!v.capped, at: v.at, anchor: v.anchor == null ? null : v.anchor });
 const putPend = (v, a) => { try { if (v) { const j = pendJson(v); sessionStorage.setItem(pKey(a), j); return sessionStorage.getItem(pKey(a)) === j; } sessionStorage.removeItem(pKey(a)); return sessionStorage.getItem(pKey(a)) === null; } catch (_) { return false; } };
 const newCid = () => { try { if (crypto.randomUUID) return crypto.randomUUID(); } catch (_) {} const b = crypto.getRandomValues(new Uint8Array(16)); b[6] = (b[6] & 15) | 64; b[8] = (b[8] & 63) | 128; const h = [...b].map(x => x.toString(16).padStart(2, '0')).join(''); return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`; };
 
@@ -32,17 +32,33 @@ async function load(quiet) {
   if (!quiet) { state = { ...state, st: 'loading' }; render(); }
   let r; try { r = await window.YC.chatList(); } catch (_) { r = null; }
   if (seq !== readSeq || acct() !== a) return false;   // a newer read, or another account, owns the screen
-  state = r && r.ok ? { st: 'ok', rows: r.rows, at: Date.now(), acct: a, more: !!r.more, complete: r.complete !== false } : { ...state, st: 'fail' };   // complete=false: a capped older-server list
+  if (r && r.ok) {
+    // Sprint 6: earlier pages already shown stay shown when the newest page still joins them (overlapping ids), so a
+    // refresh or the 30-second poll never undoes "Show earlier messages"; rows inside the new page come from the server
+    let rows = r.rows, more = !!r.more;
+    if (r.complete !== false && more && state.acct === a && state.rows.length && rows.length && rows[0].id <= state.rows[state.rows.length - 1].id) {
+      const keep = state.rows.filter(m => m.id < rows[0].id); if (keep.length) { rows = [...keep, ...rows]; more = !!state.more; }
+    }
+    state = { st: 'ok', rows, at: Date.now(), acct: a, more, complete: r.complete !== false };   // complete=false: a capped older-server list
+  } else state = { ...state, st: 'fail' };
   reviewManual(!!(r && r.ok), a);
   if (view.name === 'team') render();
   return !!(r && r.ok);
 }
 // Sprint 5: a manual choice is only as good as the view it was made on. After every head read: a failed read resets a
 // choice to "Not confirmed" (Check again; text kept); a capped/incomplete view keeps only the no-write choices.
+// Sprint 6: a successful page is not the whole conversation. A missing message proves nothing unless the view shows
+// every message that could be that attempt: the whole history (no older pages), or every message since the newest
+// one that was already stored when the attempt began (its anchor id; ids only grow, so the attempt's row, if stored,
+// has a larger id). A capped older-server list never qualifies. Without that, only the no-write choices are offered.
+const covered = pend => state.st === 'ok' && state.complete !== false &&
+  (!state.more || (pend && pend.anchor != null && state.rows.length > 0 && state.rows[0].id <= pend.anchor));
+const anchorNow = a => state.acct === a && state.rows.length ? state.rows[state.rows.length - 1].id : null;
 function reviewManual(ok, a) {
   const p = view.name === 'team' && view.p; if (!p || !p.pend || p.pend.state !== 'manual' || p.acct !== a) return;
-  if (!ok) { p.pend.state = 'unconfirmed'; p.pend.partial = false; putPend(p.pend, a); p.msg = t('tc9Recheck'); }
-  else if (state.complete === false && !p.pend.partial) { p.pend.partial = true; putPend(p.pend, a); }
+  if (!ok) { p.pend.state = 'unconfirmed'; p.pend.partial = false; putPend(p.pend, a); p.msg = t('tc9Recheck'); return; }
+  if (state.complete === false) p.pend.capped = true;   // a capped older-server list stays decisive: never "send again" for this attempt
+  const part = !!p.pend.capped || !covered(p.pend); if (part !== !!p.pend.partial) { p.pend.partial = part; putPend(p.pend, a); } else if (p.pend.capped) putPend(p.pend, a);
 }
 const when = iso => { try { return new Date(iso).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', timeZone: 'Africa/Cairo' }); } catch (_) { return ''; } };
 
@@ -69,7 +85,7 @@ export function install_team_1() {
         + (p.pend ? `<div class="ask8m me"><div dir="auto">${esc(p.pend.body)}</div><div class="tc8w">${p.pend.state === 'sending' ? t('tc8Sending') : `<b>${t('tc9Unconf')}</b>`}</div></div>` : '')
         // the person decides only on a complete view; on a capped list a missing message proves nothing, so no "send again"
         + (p.pend && p.pend.state === 'manual' ? (p.pend.partial
-            ? `<div class="small" role="alert">${t('tc9ManualPartial')}</div><div class="ask8a"><button type="button" class="pill" data-act="tcMine">${t('tc9Mine')}</button><button type="button" class="pill" data-act="tcKeep">${t('tc9Keep')}</button></div>`
+            ? `<div class="small" role="alert">${t(p.pend.capped ? 'tc9ManualPartial' : 'tc9ManualOlder')}</div><div class="ask8a"><button type="button" class="pill" data-act="tcMine">${t('tc9Mine')}</button><button type="button" class="pill" data-act="tcKeep">${t('tc9Keep')}</button></div>`
             : `<div class="small" role="alert">${t('tc9Manual')}</div><div class="ask8a"><button type="button" class="pill" data-act="tcMine">${t('tc9Mine')}</button><button type="button" class="pill" data-act="tcAgain">${t('tc9Again')}</button></div>`) : '');
     return topbar(t('tc8T')) + `<main class="stack ask8">${head}
      <div class="ask8log" role="log" aria-live="polite" aria-label="${t('tc8T')}">${log}</div>
@@ -84,20 +100,20 @@ export function install_team_1() {
     send(!!(view.p.pend && view.p.pend.state === 'unconfirmed'));   // while unconfirmed, the button checks first
   });
   // one attempt: the note first (verified), then the send; the outcome is kept with the account it was sent for
-  async function attempt(p, a, body, cid, legacy) {
-    const pend = { body, cid, legacy: !!legacy, at: Date.now(), state: 'sending' };
+  async function attempt(p, a, body, cid, legacy, anchor) {
+    const now = anchorNow(a), pend = { body, cid, legacy: !!legacy, at: Date.now(), state: 'sending', anchor: anchor != null && (now == null || anchor < now) ? anchor : now };
     if (!putPend(pend, a)) { p.msg = t('tc9NoNote'); render(); return; }   // nothing sent: the draft stays in the box
     const g = window.__ycClear || 0;
     p.draft = body; putDraft(body, a); p.busy = true; p.pend = pend; p.msg = t('tc8Sending'); render();
     let r; try { r = await window.YC.chatSend(body, p.topic, legacy ? null : cid); } catch (_) { r = { ok: false, code: 'uncertain' }; }
     if ((window.__ycClear || 0) !== g) { putPend(null, a); putDraft('', a); return; }   // this phone was cleared meanwhile: write nothing back
     if (r && r.legacy) pend.legacy = true;
-    const unsure = !r || r.code === 'uncertain';
+    const unsure = !r || r.code === 'uncertain' || r.code === 'unknown';   // 'unknown': the server stored nothing while its references are being restored; keep it unresolved
     if (r && r.ok) { putPend(null, a); putDraft('', a); } else if (!unsure) putPend(null, a); else { pend.state = 'unconfirmed'; putPend(pend, a); }
     if (acct() !== a || view.p !== p) return;   // the screen moved on: the next visit reads the stored outcome
     p.busy = false;
     if (r && r.ok) { p.pend = null; p.draft = ''; p.msg = t('tc8Sent'); await load(true); }
-    else if (unsure) { p.msg = t('tc9UnconfD'); render(); }
+    else if (unsure) { p.msg = t(r && r.code === 'unknown' ? 'tc9Unknown' : 'tc9UnconfD'); render(); }
     else { p.pend = null; p.msg = t(!navigator.onLine ? 'tc8Offline' : r.code === 'rate_limited' ? 'tc8Rate' : r.code === 'no_links' ? 'tc8Links' : 'tc8NotSent'); render(); }
     const i = document.getElementById('tc8-q'); if (i) i.focus();
   }
@@ -114,7 +130,7 @@ export function install_team_1() {
         p.busy = false;
         if (acct() !== a || view.p !== p) return;
         if (st && st.ok && st.stored) { p.pend = null; putPend(null, a); p.draft = ''; putDraft('', a); p.msg = t('tc8Sent'); await load(true); return; }
-        if (st && st.ok && !st.stored) return attempt(p, a, pend.body, pend.cid, false);   // that exact attempt is missing: retry with the SAME reference (the server stores it at most once)
+        if (st && st.ok && !st.stored) return attempt(p, a, pend.body, pend.cid, false, pend.anchor);   // that exact attempt is missing: retry with the SAME reference (the server stores it at most once)
         if (st && st.unknown) { p.msg = t('tc9Unknown'); render(); return; }   // references not intact on the server: stays unresolved
         if (!(st && st.legacy)) { p.msg = t('tc9CheckFail'); render(); return; }
         pend.legacy = true;
@@ -124,7 +140,8 @@ export function install_team_1() {
       const ok = await load(true); p.busy = false;
       if (acct() !== a || view.p !== p) return;
       if (!ok) { p.msg = t('tc9CheckFail'); render(); return; }   // a failed refresh shows nothing to decide on: stay unconfirmed
-      pend.state = 'manual'; pend.partial = state.complete === false; putPend(pend, a); p.msg = ''; render(); return;
+      if (state.complete === false) pend.capped = true;
+      pend.state = 'manual'; pend.partial = !!pend.capped || !covered(pend); putPend(pend, a); p.msg = ''; render(); return;
     }
     const body = (ta ? ta.value : p.draft || '').trim();
     if (!body) return;
@@ -139,7 +156,7 @@ export function install_team_1() {
     p.busy = true; p.msg = t('tc9Checking'); render();
     const ok = await load(true); p.busy = false;
     if (acct() !== a || view.p !== p) return;
-    if (!ok || state.complete === false || p.pend !== pend || pend.state !== 'manual' || pend.partial) { render(); return; }   // reviewManual already downgraded it
+    if (!ok || !covered(pend) || p.pend !== pend || pend.state !== 'manual' || pend.partial) { render(); return; }   // reviewManual already downgraded it
     p.msg = ''; p.pend = null; return attempt(p, a, pend.body, newCid(), true);   // the person saw the complete conversation: send it once more
   }
   document.addEventListener('change', e => { if (e.target && e.target.name === 'tc8t' && view.name === 'team') { view.p.topic = e.target.value; const ta = document.getElementById('tc8-q'); view.p.draft = ta ? ta.value : view.p.draft; render(); } });
@@ -157,6 +174,8 @@ export function install_team_1() {
     olderBusy = false;
     if (acct() !== a || seq !== readSeq || !state.rows[0] || state.rows[0].id !== first.id || !r || !r.ok) { if (view.name === 'team') render(); return; }
     const have = new Set(state.rows.map(m => m.id));
-    state = { ...state, rows: [...r.rows.filter(m => !have.has(m.id)), ...state.rows], more: !!r.more }; if (view.name === 'team') render();
+    state = { ...state, rows: [...r.rows.filter(m => !have.has(m.id)), ...state.rows], more: !!r.more };
+    reviewManual(true, a);   // more of the conversation is shown now: it may cover the unconfirmed attempt
+    if (view.name === 'team') render();
   }
 }

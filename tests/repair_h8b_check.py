@@ -3,7 +3,7 @@
 account; loading / failed / stale / confirmed-empty threads look different and a failed read shows Retry, never
 "No messages", with no Send; sending / sent / not confirmed are distinct; a retry after an unanswered send checks
 the thread first and never duplicates; visitor -> staff -> visitor with independent sessions."""
-import asyncio, json, pathlib, sys
+import asyncio, json, pathlib, re, sys
 from playwright.async_api import async_playwright
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 def harness(name):
@@ -367,6 +367,42 @@ async def main():
             await pg.click('#msg-back'); await pg.wait_for_timeout(100); await open_thread(pg, 'u-visitor-chat-1'); await pg.wait_for_timeout(1500)
             check('hist ' not in await pg.inner_text('.thread'), f'{W} pending earlier page dropped after a thread switch')
             await ctx.close()
+            # S13 (sprint 6) references removed (20261221_01 taken out) while pages (20261221_02) remain: a newest page is not
+            # the whole thread. The committed reply is older than the newest page -> no "send again", nothing written,
+            # until earlier pages cover the time of the attempt; then an explicit resend writes exactly once.
+            ctx, pg = await A['open_page'](b, width=width, seed={**S, 'lostRpc': {'team_reply': True}})
+            await open_thread(pg); await pg.fill('#msg-reply', 'Old committed reply'); await pg.click('#msg-send'); await pg.wait_for_timeout(500)
+            check(await count_body(pg, 'Old committed reply') == 1 and await pg.locator('#msg-check').count() == 1, f'{W} S13 setup: reply stored, answer lost, Not confirmed')
+            await pg.evaluate(f"__fakeDb.lostRpc={{}}; __fakeDb.clientIds=false; __fakeDb.chat.forEach(m=>{{m.client_id=null}}); for(let i=1;i<=650;i++)__fakeDb.chat.push({{id:2000+i,thread_user:{json.dumps(TH)},sender:i%3?'visitor':'team',topic:'trip',body:'newer '+i,created_at:new Date(Date.now()+i*1000).toISOString(),read:true}}); 0")
+            n0 = await rpc_n(pg, 'team_reply'); await pg.click('#msg-check'); await pg.wait_for_timeout(600)
+            th_text = await pg.inner_text('.thread')
+            check(await pg.locator('#msg-again').count() == 0 and await pg.locator('#msg-keep').count() == 1 and await pg.locator('#msg-older').count() == 1
+                  and await rpc_n(pg, 'team_reply') == n0 and 'Earlier messages are not all shown' in await tv(pg),
+                  f'{W} S13 newest page only: no "send again", no-write choices and Show earlier offered, nothing written (again={await pg.locator("#msg-again").count()} keep={await pg.locator("#msg-keep").count()} older={await pg.locator("#msg-older").count()} writes={await rpc_n(pg, "team_reply") - n0})')
+            again_early = False
+            for _ in range(6):
+                if await pg.locator('#msg-again').count() or not await pg.locator('#msg-older').count(): break
+                await pg.click('#msg-older'); await pg.wait_for_timeout(300)
+                if await pg.locator('#msg-again').count() and len(set(re.findall(r'newer (\d+)', await pg.inner_text('.thread')))) < 650: again_early = True
+            th_text = await pg.inner_text('.thread')
+            check(await pg.locator('#msg-again').count() == 1 and len(set(re.findall(r'newer (\d+)', th_text))) == 650 and await rpc_n(pg, 'team_reply') == n0 and not again_early,
+                  f'{W} S13 "send again" appears only once earlier pages cover the attempt (the committed reply is then visible); still nothing written')
+            await pg.click('#msg-again'); await pg.wait_for_timeout(600)
+            check(await rpc_n(pg, 'team_reply') == n0 + 1 and await count_body(pg, 'Old committed reply') == 2, f'{W} S13 deliberate resend on a covered view: exactly one write')
+            await ctx.close()
+            # S13b the earlier pages a person opened stay shown across refreshes, so coverage is not lost by a poll
+            ctx, pg = await A['open_page'](b, width=width, seed={**S})
+            await pg.evaluate(fill(650)); await open_thread(pg); await pg.click('#msg-older'); await pg.wait_for_timeout(300)
+            before = len(await ids_shown(pg)); await refresh(pg); after = await ids_shown(pg)
+            check(before == 400 and len(after) == 400 and len(set(after)) == 400, f'{W} S13b earlier pages kept after a refresh ({before} -> {len(after)})')
+            await ctx.close()
+            # S14 (sprint 6) references not intact on the server: a reply is not stored ('unknown'); text kept, unresolved
+            ctx, pg = await A['open_page'](b, width=width, seed={**S, 'idsLost': True})
+            await open_thread(pg); await pg.fill('#msg-reply', 'While lost'); await pg.click('#msg-send'); await pg.wait_for_timeout(500)
+            check(await count_body(pg, 'While lost') == 0 and await pg.locator('#msg-check').count() == 1 and 'replies are paused' in await tv(pg), f'{W} S14 server references lost: nothing stored, Not confirmed, text kept')
+            await pg.click('#msg-check'); await pg.wait_for_timeout(500)
+            check(await count_body(pg, 'While lost') == 0 and await pg.locator('#msg-again, #msg-mine').count() == 0 and await pg.locator('#msg-check').count() == 1, f'{W} S14 Check while lost: still unresolved, nothing sent')
+            await ctx.close()
             # S8 refusal: Not sent, text kept
             ctx, pg = await A['open_page'](b, width=width, seed={**S})
             await open_thread(pg); await pg.fill('#msg-reply', 'x' * 5); await pg.evaluate("__fakeDb.failRpc={team_reply:'denied'}"); await pg.click('#msg-send'); await pg.wait_for_timeout(300)
@@ -556,6 +592,41 @@ async def main():
             await pg.click('[data-act=tcOlder]'); await pg.wait_for_timeout(200)
         shown = await vids(pg, 'vd')
         check(calls == 1 and len(shown) == 650 and len(set(shown)) == 650, f'[visitor] quick double click: one request ({calls}), 650 rows shown once ({len(shown)} / {len(set(shown))})')
+        await ctx.close()
+        # (sprint 6) references removed while pages remain: the newest page does not cover the committed attempt
+        ctx, pg = await vpage(b, V['GUEST'])
+        await pg.evaluate("for(let i=1;i<=10;i++)__chat.rows.push({id:i,sender:'team',topic:'trip',body:'vp '+i,created_at:new Date().toISOString(),client_id:null}); __chat.paged=true; 0"); await vteam(pg)
+        await pg.evaluate("__chat.next='lost'; 0"); await vsend(pg, 'V old committed')
+        check(await pg.evaluate(rowsn('V old committed')) == 1 and await pg.locator('[data-act=tcCheck]').count() == 1, '[visitor] S13 setup: stored, answer lost, Not confirmed')
+        await pg.evaluate("__chat.next='ok'; __chat.noIds=true; __chat.rows.forEach(m=>{m.client_id=null}); for(let i=12;i<=661;i++)__chat.rows.push({id:i,sender:i%3?'visitor':'team',topic:'trip',body:'vp '+i,created_at:new Date().toISOString(),client_id:null}); 0")
+        await revisit(pg); n0 = await pg.evaluate(sends('V old committed'))
+        await pg.click('[data-act=tcCheck]'); await pg.wait_for_timeout(500)
+        log = await vlog(pg)
+        check(await pg.locator('[data-act=tcAgain]').count() == 0 and await pg.locator('[data-act=tcKeep]').count() == 1 and await pg.locator('[data-act=tcOlder]').count() == 1
+              and await pg.evaluate(sends('V old committed')) == n0 and "aren't all shown" in log, '[visitor] S13 newest page only: no "send again", no-write choices and Show earlier offered, nothing sent')
+        early = False
+        for i in range(8):
+            if await pg.locator('[data-act=tcAgain]').count(): break
+            if not await pg.locator('[data-act=tcOlder]').count(): break
+            await pg.click('[data-act=tcOlder]'); await pg.wait_for_timeout(250)
+            if await pg.locator('[data-act=tcAgain]').count() and 'vp 1\n' not in (await vlog(pg)) and min(await vids(pg, 'vp')) > 10: early = True
+        check(await pg.locator('[data-act=tcAgain]').count() == 1 and min(await vids(pg, 'vp')) <= 10 and not early and await pg.evaluate(sends('V old committed')) == n0,
+              '[visitor] S13 "send again" appears only once earlier pages cover the attempt; nothing sent')
+        await pg.click('[data-act=tcAgain]'); await pg.wait_for_timeout(600)
+        check(await pg.evaluate(sends('V old committed')) == n0 + 1, '[visitor] S13 deliberate resend on a covered view: exactly one send')
+        await ctx.close()
+        # (sprint 6) earlier pages stay shown across a revisit (coverage survives the 30-second poll)
+        ctx, pg = await vpage(b, V['GUEST'])
+        await pg.evaluate("for(let i=1;i<=650;i++)__chat.rows.push({id:i,sender:'visitor',topic:'trip',body:'vk '+i,created_at:new Date().toISOString(),client_id:null}); __chat.paged=true; 0"); await vteam(pg)
+        await pg.click('[data-act=tcOlder]'); await pg.wait_for_timeout(300); n1 = len(await vids(pg, 'vk')); await revisit(pg); k = await vids(pg, 'vk')
+        check(n1 == 200 and len(k) == 200 and len(set(k)) == 200, f'[visitor] S13b earlier pages kept across a revisit ({n1} -> {len(k)})')
+        await ctx.close()
+        # (sprint 6) references not intact on the server: the send stores nothing ('unknown'); text kept, unresolved
+        ctx, pg = await vpage(b, V['GUEST']); await vteam(pg)
+        await pg.evaluate("__chat.next='unknown'; __chat.unknown=true; 0"); await vsend(pg, 'V while lost')
+        check(await pg.evaluate(rowsn('V while lost')) == 0 and await pg.locator('[data-act=tcCheck]').count() == 1 and 'V while lost' in await vlog(pg), '[visitor] S14 server references lost: nothing stored, Not confirmed, text kept')
+        n0 = await pg.evaluate(sends('V while lost')); await pg.click('[data-act=tcCheck]'); await pg.wait_for_timeout(400)
+        check(await pg.evaluate(sends('V while lost')) == n0 and await pg.locator('[data-act=tcAgain],[data-act=tcMine]').count() == 0 and await pg.locator('[data-act=tcCheck]').count() == 1, '[visitor] S14 Check while lost: still unresolved, nothing sent')
         await ctx.close()
         # (retest 2) visitor: unconfirmed message across reload, and a live account change
         for stored in (True, False):

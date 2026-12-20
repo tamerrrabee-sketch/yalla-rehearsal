@@ -69,7 +69,7 @@ const pKey = th => PEND + (STAFF || '?') + ':' + th;
 // this tab cannot keep it, nothing is sent. Text is never proof of delivery: with migration 20261221_01 the server says
 // whether that exact attempt was stored and a retry reuses the same reference; without it ('legacy') the person decides.
 const getPend = th => { try { const v = JSON.parse(sessionStorage.getItem(pKey(th)) || 'null'); return v && typeof v.body === 'string' ? { ...v, cid: v.cid || null, legacy: !!v.legacy || !v.cid, state: v.manual ? 'manual' : 'unconfirmed' } : null; } catch (_) { return null; } };
-const putPend = (th, v) => { try { if (v) { const j = JSON.stringify({ body: v.body, cid: v.cid, legacy: !!v.legacy, manual: v.state === 'manual', partial: !!v.partial, at: v.at }); sessionStorage.setItem(pKey(th), j); return sessionStorage.getItem(pKey(th)) === j; } sessionStorage.removeItem(pKey(th)); return sessionStorage.getItem(pKey(th)) === null; } catch (_) { return false; } };
+const putPend = (th, v) => { try { if (v) { const j = JSON.stringify({ body: v.body, cid: v.cid, legacy: !!v.legacy, manual: v.state === 'manual', partial: !!v.partial, capped: !!v.capped, at: v.at, anchor: v.anchor == null ? null : v.anchor }); sessionStorage.setItem(pKey(th), j); return sessionStorage.getItem(pKey(th)) === j; } sessionStorage.removeItem(pKey(th)); return sessionStorage.getItem(pKey(th)) === null; } catch (_) { return false; } };
 const newCid = () => { try { if (crypto.randomUUID) return crypto.randomUUID(); } catch (_) {} const b = crypto.getRandomValues(new Uint8Array(16)); b[6] = (b[6] & 15) | 64; b[8] = (b[8] & 63) | 128; const h = [...b].map(x => x.toString(16).padStart(2, '0')).join(''); return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`; };
 let STAFF_IDS = null, STAFF_PAGES = null;   // does the backend take message references? null until an answer says so
 const noFn = code => /PGRST202|could not find the function/i.test(code);
@@ -91,34 +91,46 @@ async function readThread() {
   if (!paged) tt = await settleP(sb.rpc('team_thread', { p_user: want }));
   if (chat !== c || c.rseq !== seq) return false;   // another conversation, a newer generation or a newer read owns the screen
   if (!tt.error && Array.isArray(tt.data)) {
-    if (paged) { STAFF_PAGES = true; c.rows = tt.data.slice().reverse(); c.more = tt.data.some(x => x.has_more); c.complete = true; }
+    if (paged) {
+      STAFF_PAGES = true; let rows = tt.data.slice().reverse(), more = tt.data.some(x => x.has_more);
+      // Sprint 6: earlier pages already shown stay when the newest page still joins them (overlapping ids)
+      if (more && c.complete !== false && c.rows.length && rows.length && rows[0].id <= c.rows[c.rows.length - 1].id) {
+        const keep = c.rows.filter(m => m.id < rows[0].id); if (keep.length) { rows = [...keep, ...rows]; more = !!c.more; }
+      }
+      c.rows = rows; c.more = more; c.complete = true; }
     else { c.rows = tt.data; c.more = false; c.complete = tt.data.length < 500; }
     c.read = 'ok'; c.readAt = Date.now(); reviewManual(c, true); return true; }
   c.read = isDenied(tt.error) ? 'denied' : 'fail'; reviewManual(c, false); return false;   // keep the rows already shown (if any)
 }
 // Sprint 5: a manual choice is only as good as the view it was made on. After every thread read: a failed read resets it
 // to "Not confirmed" (Check again; text kept); a capped/incomplete view keeps only the no-write choices.
+// Sprint 6: a successful page is not the whole thread. "Send again" needs a view that shows every message that could be
+// that attempt: the whole thread (no earlier pages) or everything since its anchor (the newest stored message when the
+// attempt began; ids only grow). A capped older-server list never qualifies.
+const covered = (c, p) => c.read === 'ok' && c.complete !== false && (!c.more || (p && p.anchor != null && c.rows.length > 0 && c.rows[0].id <= p.anchor));
 function reviewManual(c, ok) {
   const p = c.pend; if (!p || p.state !== 'manual') return;
-  if (!ok) { p.state = 'unconfirmed'; p.partial = false; putPend(c.open, p); c.msg = 'Could not refresh the conversation, so your earlier choice was reset. Your text is kept; check again.'; }
-  else if (c.complete === false && !p.partial) { p.partial = true; putPend(c.open, p); }
+  if (!ok) { p.state = 'unconfirmed'; p.partial = false; putPend(c.open, p); c.msg = 'Could not refresh the conversation, so your earlier choice was reset. Your text is kept; check again.'; return; }
+  if (c.complete === false) p.capped = true;   // a capped older-server list stays decisive: never "send again" for this attempt
+  const part = !!p.capped || !covered(c, p); if (part !== !!p.partial) { p.partial = part; putPend(c.open, p); } else if (p.capped) putPend(c.open, p);
 }
 let alertMsg = ''; // Phase 11 alerts form status
 
-async function staffAttempt(c, th, body, cid, legacy) {
-  const p = { body, cid, legacy: !!legacy, at: Date.now(), state: 'sending' };
+async function staffAttempt(c, th, body, cid, legacy, anchor) {
+  const now = c.rows.length ? c.rows[c.rows.length - 1].id : null;
+  const p = { body, cid, legacy: !!legacy, at: Date.now(), state: 'sending', anchor: anchor != null && (now == null || anchor < now) ? anchor : now };
   if (!putPend(th, p)) { c.msg = 'Not sent: this tab could not keep a recovery note for the reply (its storage refused), so nothing was sent. Your text is still in the box.'; render(); return; }
   c.draft = body; putDraft(th, body); c.busy = true; c.pend = p; c.msg = 'Sending…'; render();
   let code = 'error:no answer';
   if (!p.legacy) { code = await rpcCode('team_reply', { p_user: th, p_body: body, p_client_id: cid }); if (noFn(code)) { STAFF_IDS = false; p.legacy = true; } else if (code.startsWith('ok:')) STAFF_IDS = true; }
   if (p.legacy) code = await rpcCode('team_reply', { p_user: th, p_body: body });   // older backend: no reference (nothing ran on the first call)
   // the outcome is stored with its thread even if the screen moved on, so a later visit shows the truth
-  const ok = code.startsWith('ok:'), unsure = !ok && uncertain(code);
+  const ok = code.startsWith('ok:'), unsure = !ok && (uncertain(code) || code === 'unknown');   // 'unknown': nothing stored while references are restored
   if (ok) { putPend(th, null); putDraft(th, ''); } else if (!unsure) putPend(th, null); else { p.state = 'unconfirmed'; putPend(th, p); }
   if (chat !== c) return;
   c.busy = false;
   if (ok) { c.pend = null; c.draft = ''; c.msg = 'Sent. The visitor sees it in the app.'; await readThread(); }
-  else if (unsure) { p.state = 'unconfirmed'; c.msg = 'No answer from the server. Check before sending again, so the visitor does not get it twice.'; }
+  else if (unsure) { p.state = 'unconfirmed'; c.msg = code === 'unknown' ? "The server's message records are being restored, so replies are paused. Nothing was stored; your text is kept. Check later." : 'No answer from the server. Check before sending again, so the visitor does not get it twice.'; }
   else { c.pend = null; c.msg = 'Not sent: ' + code + '. Your text is still in the box.'; }
   if (chat === c) { render(); const r = document.getElementById('msg-reply'); if (r) r.focus(); }
 }
@@ -288,7 +300,7 @@ const VIEWS = {
       <div class="thread">${chat.readAt ? (chat.rows.map(m => `<div class="tmsg ${m.sender}"><div dir="auto" style="white-space:pre-wrap">${esc(m.body)}</div><div class="xs muted">${m.sender === 'team' ? 'Team' + (m.team_member ? ' · ' + esc(m.team_member) : '') : 'Visitor'} · ${when(m.created_at)} · ${esc(TOPIC_NAME[m.topic] || m.topic)}</div></div>`).join('') || '<div class="empty">No messages in this conversation yet.</div>') : ''}
       ${chat.pend ? `<div class="tmsg team pend" aria-live="polite"><div dir="auto" style="white-space:pre-wrap">${esc(chat.pend.body)}</div><div class="xs muted">${chat.pend.state === 'sending' ? 'Sending…' : '<b>Not confirmed</b>: it may or may not have reached the visitor.'}</div></div>` : ''}</div>
       ${chat.pend && chat.pend.state === 'manual' ? (chat.pend.partial
-        ? `<div class="stalebar" role="alert"><p>This server can't show the newest messages of this long conversation, so not seeing your reply here does not mean it wasn't sent. Yalla will not resend it.</p><button class="btn sm" id="msg-mine">Yes, it is there</button> <button class="btn sec sm" id="msg-keep">Keep it as a draft</button></div>`
+        ? `<div class="stalebar" role="alert"><p>${chat.pend.capped ? "This server can't show the newest messages of this long conversation, so not seeing your reply here does not mean it wasn't sent. Yalla will not resend it." : "Earlier messages are not all shown, so not seeing your reply here does not mean it wasn't sent. Show earlier messages until your reply's time is covered, or keep it as a draft."}</p><button class="btn sm" id="msg-mine">Yes, it is there</button> <button class="btn sec sm" id="msg-keep">Keep it as a draft</button></div>`
         : `<div class="stalebar" role="alert"><p>This server cannot say whether this exact reply was stored (it keeps no message reference yet). Look at the conversation above: is your reply there?</p><button class="btn sm" id="msg-mine">Yes, it is there</button> <button class="btn sec sm" id="msg-again">No, send it again</button></div>`) : ''}
       <label class="f">Your reply<textarea id="msg-reply" rows="4" maxlength="1000" dir="auto">${esc(chat.draft)}</textarea></label>
       <p>${chat.pend && chat.pend.state === 'unconfirmed' ? `<button class="btn" id="msg-check">Check, and send only if it is missing</button>` : `<button class="btn" id="msg-send" ${chat.busy || !chat.readAt || chat.pend ? 'disabled' : ''}>Send reply</button>`} <span id="msg-st" role="status">${esc(chat.msg || (!chat.readAt ? 'Send is available once this conversation has loaded.' : ''))}</span></p>`;
@@ -566,6 +578,7 @@ function wire() {
       if (c.rseq === seq && c.rows[0] && c.rows[0].id === first.id && !r.error && Array.isArray(r.data)) {
         const have = new Set(c.rows.map(m => m.id));
         c.rows = [...r.data.slice().reverse().filter(m => !have.has(m.id)), ...c.rows]; c.more = r.data.some(x => x.has_more);
+        reviewManual(c, true);   // more of the thread is shown now: it may cover the unconfirmed reply
       }
       render(); return;
     }
@@ -581,7 +594,7 @@ function wire() {
       e.target.disabled = true; c.busy = true; c.msg = 'Checking the conversation again…'; render();
       const ok = await readThread(); c.busy = false;
       if (chat !== c) return;
-      if (!ok || c.complete === false || c.pend !== p || p.state !== 'manual' || p.partial) { render(); return; }   // reviewManual already downgraded it
+      if (!ok || !covered(c, p) || c.pend !== p || p.state !== 'manual' || p.partial) { render(); return; }   // reviewManual already downgraded it
       c.msg = ''; c.pend = null; putPend(th, null); await staffAttempt(c, th, p.body, newCid(), true); return;
     }
     if (e.target.id === 'msg-send' || e.target.id === 'msg-check') {
@@ -594,14 +607,15 @@ function wire() {
           const code = await rpcCode('team_reply_status', { p_user: th, p_client_id: p.cid });
           c.busy = false; if (chat !== c) return;
           if (code.startsWith('ok:')) { c.pend = null; putPend(th, null); c.draft = ''; putDraft(th, ''); c.msg = 'It had arrived. Sent; the visitor sees it in the app.'; await readThread(); render(); return; }
-          if (code === 'missing') { await staffAttempt(c, th, p.body, p.cid, false); return; }   // that exact attempt is missing: retry with the SAME reference
+          if (code === 'missing') { await staffAttempt(c, th, p.body, p.cid, false, p.anchor); return; }   // that exact attempt is missing: retry with the SAME reference
           if (code === 'unknown') { c.msg = "The server's message records are being restored, so this reply can't be checked yet. Nothing was sent again; check later."; render(); return; }
           if (!noFn(code)) { c.msg = 'Still could not check. Nothing was sent again. Try again.'; render(); return; }
           STAFF_IDS = false; p.legacy = true;
         }
         c.busy = true; const ok = await readThread(); c.busy = false; if (chat !== c) return;
         if (!ok) { c.msg = 'Could not load the conversation to check. Nothing was sent again. Try again.'; render(); return; }
-        p.state = 'manual'; p.partial = c.complete === false; putPend(th, p); c.msg = ''; render(); return;   // never resend automatically without a reference
+        if (c.complete === false) p.capped = true;
+        p.state = 'manual'; p.partial = !!p.capped || !covered(c, p); putPend(th, p); c.msg = ''; render(); return;   // never resend automatically without a reference
       }
       if (c.pend) return;   // never a direct send while an earlier reply is unconfirmed
       const body = (ta ? ta.value : c.draft).trim(); if (!body || !c.readAt) return;

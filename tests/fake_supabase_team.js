@@ -106,10 +106,11 @@ function rpc(name, a) {
       if (db.clientIds === false) return noFn();
       const had = db.chat.find(x => x.thread_user === a.p_user && x.client_id === a.p_client_id && x.sender === 'team');
       if (had) return ok('ok:' + had.id);   // the same attempt again: nothing new stored
+      if (db.idsLost) return ok('unknown');   // sprint 6: references not intact: nothing stored for an unmatched reference
     }
     const b = String(a.p_body || '').trim(); if (!b) return ok('empty'); if (b.length > 1000) return ok('too_long');
     const last = db.chat.filter(m => m.thread_user === a.p_user).pop(); if (!last) return ok('no_thread');
-    const m = { id: db.chat.length + 1, thread_user: a.p_user, sender: 'team', topic: last.topic, body: b, team_member: 'team', created_at: new Date().toISOString(), read: false, client_id: a.p_client_id || null };
+    const m = { id: db.chat.reduce((x, y) => Math.max(x, y.id), 0) + 1, thread_user: a.p_user, sender: 'team', topic: last.topic, body: b, team_member: 'team', created_at: new Date().toISOString(), read: false, client_id: a.p_client_id || null };
     db.chat.push(m); return ok('ok:' + m.id);
   }
   if (name === 'review_provider_document') {
