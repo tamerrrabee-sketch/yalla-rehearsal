@@ -1,0 +1,50 @@
+# Diagnostic only (rehearsal repository): verify the revised tests/phase10_check.py wait on the same GitHub runner
+# image as test.yml. Builds and tests only; nothing is deployed, no secrets, read-only token.
+name: Verify ratings-screen settle wait
+on:
+  push:
+    branches: ['diag/axe-wait-entrance']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install web dependencies
+        working-directory: web
+        run: npm ci
+      - name: Build with Vite (same as test.yml)
+        working-directory: web
+        run: npm run build
+      - name: Install browser (same as test.yml)
+        run: pip install playwright opencv-python-headless numpy pyyaml && python -m playwright install --with-deps chromium
+      - name: Same order as test.yml up to phase10, phase10 ten more times, then the settle self-test
+        run: |
+          printf 'window.YALLA_CONFIG={};\n' > web/dist/config.js
+          (cd web/dist && python -m http.server 8765 &)
+          sleep 1
+          fail=0
+          for t in smoke lazy_check journey_check provider_check admin_check phase10_check; do python tests/$t.py > diag-$t.log 2>&1; rc=$?; echo "$t exit=$rc" | tee -a diag-summary.txt; tail -3 diag-$t.log; [ $rc -eq 0 ] || fail=1; done
+          for i in $(seq 1 10); do python tests/phase10_check.py > diag-phase10-repeat-$i.log 2>&1; rc=$?; echo "phase10 repeat $i exit=$rc" | tee -a diag-summary.txt; tail -2 diag-phase10-repeat-$i.log; [ $rc -eq 0 ] || fail=1; done
+          python .github/diag/settle_selftest.py 2>&1 | tee diag-selftest.txt; rc=${PIPESTATUS[0]}; echo "settle self-test exit=$rc" | tee -a diag-summary.txt; [ $rc -eq 0 ] || fail=1
+          exit $fail
+        shell: bash {0}
+      - name: Keep the evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: settle-wait-verification
+          path: |
+            diag-*.log
+            diag-summary.txt
+            diag-selftest.txt
+          retention-days: 14
