@@ -107,6 +107,9 @@ async function readThread() {
 // Sprint 6: a successful page is not the whole thread. "Send again" needs a view that shows every message that could be
 // that attempt: the whole thread (no earlier pages) or everything since its anchor (the newest stored message when the
 // attempt began; ids only grow). A capped older-server list never qualifies.
+// Sprint 7: the messages the person reviewed (after the attempt's anchor, or all shown); a final read that changes them
+// withdraws the choice until the person looks again.
+const reviewed = (c, p) => c.rows.filter(m => p.anchor == null || m.id > p.anchor).map(m => m.id).join(',');
 const covered = (c, p) => c.read === 'ok' && c.complete !== false && (!c.more || (p && p.anchor != null && c.rows.length > 0 && c.rows[0].id <= p.anchor));
 function reviewManual(c, ok) {
   const p = c.pend; if (!p || p.state !== 'manual') return;
@@ -591,10 +594,12 @@ function wire() {
       if (e.target.id === 'msg-mine') { c.pend = null; putPend(th, null); c.draft = ''; putDraft(th, ''); c.msg = 'Marked as sent.'; render(); return; }
       if (p.partial) return;   // never "send again" on the strength of a capped list
       // re-read first: the choice stands only if the conversation is still complete and readable right now
+      const seen = reviewed(c, p);
       e.target.disabled = true; c.busy = true; c.msg = 'Checking the conversation again…'; render();
       const ok = await readThread(); c.busy = false;
       if (chat !== c) return;
       if (!ok || !covered(c, p) || c.pend !== p || p.state !== 'manual' || p.partial) { render(); return; }   // reviewManual already downgraded it
+      if (reviewed(c, p) !== seen) { c.msg = 'New messages appeared while checking. Nothing was sent; look at the conversation again before you decide.'; render(); return; }
       c.msg = ''; c.pend = null; putPend(th, null); await staffAttempt(c, th, p.body, newCid(), true); return;
     }
     if (e.target.id === 'msg-send' || e.target.id === 'msg-check') {

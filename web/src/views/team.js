@@ -53,6 +53,9 @@ async function load(quiet) {
 // has a larger id). A capped older-server list never qualifies. Without that, only the no-write choices are offered.
 const covered = pend => state.st === 'ok' && state.complete !== false &&
   (!state.more || (pend && pend.anchor != null && state.rows.length > 0 && state.rows[0].id <= pend.anchor));
+// Sprint 7: what the person reviewed. The messages that could be the attempt (all after its anchor, or all shown); if the
+// final read changes them, the choice is withdrawn until the person looks again.
+const reviewed = pend => state.rows.filter(m => pend.anchor == null || m.id > pend.anchor).map(m => m.id).join(',');
 const anchorNow = a => state.acct === a && state.rows.length ? state.rows[state.rows.length - 1].id : null;
 function reviewManual(ok, a) {
   const p = view.name === 'team' && view.p; if (!p || !p.pend || p.pend.state !== 'manual' || p.acct !== a) return;
@@ -153,10 +156,12 @@ export function install_team_1() {
     if (!again) { p.pend = null; putPend(null, a); p.draft = ''; putDraft('', a); p.msg = t('tc9Marked'); render(); return; }
     if (pend.partial) return;   // never "send again" on the strength of a capped list
     // re-read first: the choice stands only if the conversation is still complete and readable right now
+    const seen = reviewed(pend);
     p.busy = true; p.msg = t('tc9Checking'); render();
     const ok = await load(true); p.busy = false;
     if (acct() !== a || view.p !== p) return;
     if (!ok || !covered(pend) || p.pend !== pend || pend.state !== 'manual' || pend.partial) { render(); return; }   // reviewManual already downgraded it
+    if (reviewed(pend) !== seen) { p.msg = t('tc9Changed'); render(); return; }   // new messages appeared: nothing is sent until the person decides again
     p.msg = ''; p.pend = null; return attempt(p, a, pend.body, newCid(), true);   // the person saw the complete conversation: send it once more
   }
   document.addEventListener('change', e => { if (e.target && e.target.name === 'tc8t' && view.name === 'team') { view.p.topic = e.target.value; const ta = document.getElementById('tc8-q'); view.p.draft = ta ? ta.value : view.p.draft; render(); } });

@@ -403,6 +403,26 @@ async def main():
             await pg.click('#msg-check'); await pg.wait_for_timeout(500)
             check(await count_body(pg, 'While lost') == 0 and await pg.locator('#msg-again, #msg-mine').count() == 0 and await pg.locator('#msg-check').count() == 1, f'{W} S14 Check while lost: still unresolved, nothing sent')
             await ctx.close()
+            # S15 (sprint 7) the original arrives during the final check (delayed commit, lost answer): the choice is withdrawn,
+            # the fresh history is shown, nothing is written until the person decides again
+            ctx, pg = await A['open_page'](b, width=width, seed={**S, 'clientIds': False, 'failRpc': {'team_reply': 'net'}})
+            check(await manual_full(pg, 'Delayed commit reply'), f'{W} S15 setup: complete-view choice offered')
+            n0 = await rpc_n(pg, 'team_reply')
+            await pg.evaluate(f"__fakeDb.chat.push({{id:__fakeDb.chat.reduce((x,y)=>Math.max(x,y.id),0)+1,thread_user:{json.dumps(TH)},sender:'team',topic:'trip',body:'Delayed commit reply',team_member:'team',created_at:new Date().toISOString(),read:false,client_id:null}}); 0")
+            await pg.click('#msg-again'); await pg.wait_for_timeout(600)
+            check(await rpc_n(pg, 'team_reply') == n0 and await count_body(pg, 'Delayed commit reply') == 1 and 'New messages appeared' in await tv(pg) and await pg.locator('#msg-mine').count() == 1,
+                  f'{W} S15 the original appeared in the final read: choice withdrawn, fresh history shown, nothing written')
+            await pg.click('#msg-mine'); await pg.wait_for_timeout(300)
+            check(await rpc_n(pg, 'team_reply') == n0 and await count_body(pg, 'Delayed commit reply') == 1 and await pg.locator('#msg-again, #msg-check').count() == 0, f'{W} S15 then "Yes, it is there": still one message, nothing written')
+            await ctx.close()
+            ctx, pg = await A['open_page'](b, width=width, seed={**S, 'clientIds': False, 'failRpc': {'team_reply': 'net'}})
+            check(await manual_full(pg, 'Unrelated arrival'), f'{W} S15b setup: complete-view choice offered')
+            n0 = await rpc_n(pg, 'team_reply')
+            await pg.evaluate(f"__fakeDb.chat.push({{id:__fakeDb.chat.reduce((x,y)=>Math.max(x,y.id),0)+1,thread_user:{json.dumps(TH)},sender:'visitor',topic:'trip',body:'Visitor writes meanwhile',created_at:new Date().toISOString(),read:false}}); 0")
+            await pg.click('#msg-again'); await pg.wait_for_timeout(600); n1 = await rpc_n(pg, 'team_reply')
+            await pg.click('#msg-again'); await pg.wait_for_timeout(600)
+            check(n1 == n0 and await rpc_n(pg, 'team_reply') == n0 + 1 and await count_body(pg, 'Unrelated arrival') == 1, f'{W} S15b any change withdraws the first click; a second deliberate click on the unchanged view writes once')
+            await ctx.close()
             # S8 refusal: Not sent, text kept
             ctx, pg = await A['open_page'](b, width=width, seed={**S})
             await open_thread(pg); await pg.fill('#msg-reply', 'x' * 5); await pg.evaluate("__fakeDb.failRpc={team_reply:'denied'}"); await pg.click('#msg-send'); await pg.wait_for_timeout(300)
@@ -627,6 +647,25 @@ async def main():
         check(await pg.evaluate(rowsn('V while lost')) == 0 and await pg.locator('[data-act=tcCheck]').count() == 1 and 'V while lost' in await vlog(pg), '[visitor] S14 server references lost: nothing stored, Not confirmed, text kept')
         n0 = await pg.evaluate(sends('V while lost')); await pg.click('[data-act=tcCheck]'); await pg.wait_for_timeout(400)
         check(await pg.evaluate(sends('V while lost')) == n0 and await pg.locator('[data-act=tcAgain],[data-act=tcMine]').count() == 0 and await pg.locator('[data-act=tcCheck]').count() == 1, '[visitor] S14 Check while lost: still unresolved, nothing sent')
+        await ctx.close()
+        # (sprint 7) the original arrives during the final check: withdrawn, fresh history shown, nothing sent
+        ctx, pg = await vpage(b, V['GUEST']); await vteam(pg)
+        check(await vmanual(pg, 'V delayed commit'), '[visitor] S15 setup: complete-view choice offered')
+        n0 = await pg.evaluate(sends('V delayed commit'))
+        await pg.evaluate("__chat.rows.push({id:__chat.rows.length+1,sender:'visitor',topic:'general',body:'V delayed commit',created_at:new Date().toISOString(),client_id:null}); 0")
+        await pg.click('[data-act=tcAgain]'); await pg.wait_for_timeout(500)
+        check(await pg.evaluate(sends('V delayed commit')) == n0 and await pg.evaluate(rowsn('V delayed commit')) == 1 and 'New messages appeared' in await vlog(pg) + await pg.inner_text('#tc8-form'),
+              '[visitor] S15 the original appeared in the final read: choice withdrawn, nothing sent')
+        await pg.click('[data-act=tcMine]'); await pg.wait_for_timeout(300)
+        check(await pg.evaluate(sends('V delayed commit')) == n0 and await pg.evaluate(rowsn('V delayed commit')) == 1, '[visitor] S15 then "Yes, it is there": still one message, nothing sent')
+        await ctx.close()
+        ctx, pg = await vpage(b, V['GUEST']); await vteam(pg)
+        check(await vmanual(pg, 'V unrelated arrival'), '[visitor] S15b setup: complete-view choice offered')
+        n0 = await pg.evaluate(sends('V unrelated arrival'))
+        await pg.evaluate("__chat.rows.push({id:__chat.rows.length+1,sender:'team',topic:'general',body:'Team writes meanwhile',created_at:new Date().toISOString(),client_id:null}); 0")
+        await pg.click('[data-act=tcAgain]'); await pg.wait_for_timeout(500); n1 = await pg.evaluate(sends('V unrelated arrival'))
+        await pg.click('[data-act=tcAgain]'); await pg.wait_for_timeout(500)
+        check(n1 == n0 and await pg.evaluate(sends('V unrelated arrival')) == n0 + 1, '[visitor] S15b any change withdraws the first click; a second deliberate click writes once')
         await ctx.close()
         # (retest 2) visitor: unconfirmed message across reload, and a live account change
         for stored in (True, False):
