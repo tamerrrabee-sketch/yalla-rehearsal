@@ -1,0 +1,49 @@
+# Diagnostic only (rehearsal repository): find what makes requests in the H8A offline check on the GitHub runner.
+# Builds and tests only; nothing is deployed, no secrets, read-only token. Logs redact query values and bodies.
+name: Diagnose H8A offline requests
+on:
+  push:
+    branches: ['diag/h8a-offline']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install web dependencies
+        working-directory: web
+        run: npm ci
+      - name: Build with Vite (same as test.yml)
+        working-directory: web
+        run: npm run build
+      - name: Install browser (same as test.yml)
+        run: pip install playwright opencv-python-headless numpy pyyaml && python -m playwright install --with-deps chromium
+      - name: H8A as in test.yml (5 times), then the offline probe
+        shell: bash {0}
+        run: |
+          printf 'window.YALLA_CONFIG={};\n' > web/dist/config.js
+          (cd web/dist && python -m http.server 8765 > /dev/null 2>&1 &)
+          sleep 1
+          for i in 1 2 3 4 5; do python tests/repair_h8a_check.py > diag-h8a-$i.log 2>&1; echo "h8a run $i exit=$?" | tee -a diag-summary.txt; tail -3 diag-h8a-$i.log; done
+          python .github/diag/h8a_offline_probe.py diag-h8a-probe 2>&1 | tee diag-h8a-probe.txt
+          exit 0
+      - name: Keep the evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: h8a-offline-diagnosis
+          path: |
+            diag-*.log
+            diag-summary.txt
+            diag-h8a-probe.txt
+            diag-h8a-probe/
+          retention-days: 14
