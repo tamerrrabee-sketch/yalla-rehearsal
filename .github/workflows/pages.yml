@@ -1,10 +1,17 @@
-# Publishes the app to GitHub Pages (free). Sprint 4 release gate: EVERY publish path (push to main and manual
-# dispatch) first runs the full browser suite (test.yml) and the database suite (db-tests.yml) on this same commit,
-# and publishes only if both succeeded, only from main, and only this exact SHA. It also keeps the release and its
-# matching rollback pair (previous live app + current worker policy, tools/make_rollback.mjs) as build artifacts.
-# Publishing still needs the owner's decision: see docs/RELEASE_RUNBOOK.md.
+# Publishes the app to GitHub Pages (free). IMPORTANT: a push (merge) to `main` IS an automatic publish trigger.
+# Sprint 5 release prerequisites, all enforced here, not only in the runbook:
+#   - EVERY publish path (push to main, manual dispatch) first runs the browser suite (test.yml) and the database suite
+#     (db-tests.yml) on this same commit; deploy needs both, both `success`, and refs/heads/main;
+#   - the deploy job runs in the `production` environment: with required reviewers set on that environment (owner
+#     setting, docs/RELEASE_RUNBOOK.md) GitHub holds the job until the owner approves, immediately before publishing;
+#   - tools/release/prepare.sh blocks the release on a stale rerun (tested SHA no longer main's head), any
+#     transport/auth error reading the previous release, an unexpectedly absent previous release (a genuinely new site
+#     needs the owner-approved bootstrap policy variable), an invalid app/worker rollback pair, or a failed verification;
+#   - the release, its rollback pair and the verified release manifest (run id/attempt, source SHA, previous gh-pages
+#     commit and source, worker versions, digests) are uploaded BEFORE publishing; an empty or failed upload blocks it;
+#   - a rerun after a successful publish is a deterministic no-op ("already live").
+# Rolling back is the separate, manually started, environment-gated workflow rollback.yml.
 name: Deploy app to GitHub Pages
-
 on:
   push:
     branches: [main]
@@ -27,6 +34,8 @@ jobs:
     needs: [browser-tests, database-tests]
     if: ${{ github.ref == 'refs/heads/main' && needs.browser-tests.result == 'success' && needs.database-tests.result == 'success' }}
     runs-on: ubuntu-latest
+    environment: production   # owner approval gate (required reviewers on the environment)
+    timeout-minutes: 30
     permissions:
       contents: write
     steps:
@@ -71,29 +80,37 @@ jobs:
           cp -r web/dist/. site/
           touch site/.nojekyll
 
-      - name: Prepare the matching rollback pair (previous live app + current worker policy)
-        run: |
-          if git fetch --depth=1 origin gh-pages:prev-pages 2>/dev/null; then
-            git worktree add /tmp/prev prev-pages
-            node tools/make_rollback.mjs /tmp/prev rollback-site
-          else
-            echo "No previous release to pair with."
-          fi
+      - name: Release prerequisites (stale guard, previous release, rollback pair, verified manifest)
+        id: prep
+        env:
+          YALLA_BOOTSTRAP_POLICY: ${{ vars.YALLA_BOOTSTRAP_POLICY }}
+        run: bash tools/release/prepare.sh
 
-      - name: Keep the release and its rollback pair
+      - name: Keep the release, its rollback pair and the manifest
+        if: steps.prep.outputs.publish == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: release-${{ github.sha }}
+          name: release-${{ github.sha }}-${{ github.run_attempt }}
           path: |
             site
             rollback-site
-          if-no-files-found: warn
+            release-manifest.json
+          if-no-files-found: error
           retention-days: 90
+          overwrite: false
 
       - name: Publish to the gh-pages branch
+        if: steps.prep.outputs.publish == 'true'
         uses: peaceiris/actions-gh-pages@v4
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           publish_dir: ./site
           publish_branch: gh-pages
           force_orphan: true
+
+      - name: Confirm the published release is this commit
+        if: steps.prep.outputs.publish == 'true'
+        run: |
+          git fetch --no-tags --depth=1 origin +refs/heads/gh-pages:refs/remotes/origin/gh-pages
+          git show refs/remotes/origin/gh-pages:release.json > published.json
+          node -e 'const m=require("./published.json");if(m.source_sha!==process.env.GITHUB_SHA){console.error("published "+m.source_sha);process.exit(1)}'

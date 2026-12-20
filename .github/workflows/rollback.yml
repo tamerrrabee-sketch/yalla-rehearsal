@@ -1,0 +1,65 @@
+# Sprint 5 gated rollback. Manual only (no push/schedule trigger), runs in the `production` environment (owner
+# approval), and publishes nothing unless tools/release/verify.mjs confirms that:
+#   - the artifact is the release-<sha>-<attempt> of the given run and its manifest names that source SHA;
+#   - that release is the one live now (gh-pages release.json), and it is not already a rollback;
+#   - the rollback tree is unchanged since it was recorded (digest + worker hash) and is a valid '-rb-' pair built from
+#     the current worker policy (bootstrap releases have no pair: the source-revert path applies, RELEASE_RUNBOOK.md).
+name: Roll back the web app (owner approved)
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Full SHA of the live release to roll back
+        required: true
+      run_id:
+        description: Run id of the Deploy run that published it
+        required: true
+      run_attempt:
+        description: Attempt of that run
+        required: true
+        default: '1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  rollback:
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Download the recorded release
+        uses: actions/download-artifact@v4
+        with:
+          name: release-${{ inputs.source_sha }}-${{ inputs.run_attempt }}
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+          path: artifact
+      - name: Read the live release
+        run: |
+          git fetch --no-tags --depth=1 origin +refs/heads/gh-pages:refs/remotes/origin/gh-pages
+          mkdir live && git show refs/remotes/origin/gh-pages:release.json > live/release.json
+      - name: Verify the rollback pair against the manifest and the live site
+        run: node tools/release/verify.mjs rollback --artifact artifact --source "${{ inputs.source_sha }}" --live live
+      - name: Publish the rollback pair
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./artifact/rollback-site
+          publish_branch: gh-pages
+          force_orphan: true
