@@ -20,6 +20,11 @@
 #   K  direct reference-bearing calls while lost: unmatched (old or new) references store nothing and notify nobody
 #      ('unknown'); an exact stored match still answers with its original row
 #   L  column dropped and re-created by hand (no migration) while lost: recovery does not trust the new column
+#   M  (sprint 7) same original column: a mapping AND its live value lost -> recovery refuses (the baseline is not
+#      reproduced), statuses 'unknown', retries store/notify/audit nothing; restoring the mapping recovers the original row
+#   N  original mapping restored but the live row carries a conflicting non-null id -> recovery refuses; after the live
+#      value is corrected, recovery gives back the original row
+#   (M and N for both the visitor and the team reference)
 # The older two-argument functions are checked to work after every scenario.
 # Fail-before: OLD_REF=<commit> runs the same steps with that commit's migration and removal script.
 # Usage: PGHOST=/tmp PGPORT=54329 PGUSER=postgres bash supabase/tests/chat_identity_rollback.sh
@@ -178,6 +183,46 @@ $P -c "alter table public.support_messages drop column client_id cascade" -c "al
    -c "update public.support_messages m set client_id = a.client_id from public.chat_client_id_archive a where m.id = a.message_id" >/dev/null 2>&1
 expect "L recovery does not trust a re-created column" "$($P -c "select left(public.chat_identity_recover(), 10)" 2>/dev/null)" "still lost"
 expect "L visitor stays unknown" "$(vstat)" "unknown"; expect "L nothing new" "$(counts)" "$C0"
+
+lost_checks() {   # $1 label, $2 role (v|t), $3 baseline before: refusal leaves everything unresolved and side-effect free
+  expect "$1 state stays lost" "$(state)" "lost"
+  expect "$1 original baseline unchanged" "$(baseline)" "$3"
+  if [[ $2 == v ]]; then expect "$1 affected visitor status" "$(vstat)" "unknown"; expect "$1 visitor original-reference retry stores nothing" "$(vsend $A)" "unknown"
+  else expect "$1 affected team status" "$(tstat)" "unknown"; expect "$1 team original-reference retry stores nothing" "$(tsend $B)" "unknown"; fi
+  expect "$1 new reference stores nothing either" "$(vsend eeeeeeee-1111-4111-8111-00000000c1d5)/$(tsend ffffffff-1111-4111-8111-00000000c1d6)" "unknown/unknown"
+  expect "$1 no message, audit entry or notification attempt" "$(counts)" "$C0"; }
+same_column_loss() {   # $1 label, $2 reference, $3 role
+  fresh "$1 $3: mapping and live value lost on the same original column"
+  local B0; B0=$(baseline)
+  $P -c "create table public.sc_backup as select * from public.chat_client_id_archive where client_id = '$2'" -c "delete from public.chat_client_id_archive where client_id = '$2'" >/dev/null 2>&1
+  if remove; then bad "$1 removal ran"; else ok "$1 removal refused and recorded the loss"; fi
+  $P -c "update public.support_messages set client_id = null where client_id = '$2'" >/dev/null 2>&1
+  expect "$1 column number unchanged" "$($P -c "select col_attnum = public.chat_col_attnum() from public.chat_identity_state")" "t"
+  expect "$1 recovery refuses (the original baseline is not reproduced)" "$($P -c "select left(public.chat_identity_recover(), 10)" 2>/dev/null)" "still lost"
+  lost_checks "$1" "$3" "$B0"
+  $P -c "insert into public.chat_client_id_archive select * from public.sc_backup" >/dev/null 2>&1
+  expect "$1 recovery after restoring the mapping from a backup" "$($P -c "select left(public.chat_identity_recover(), 9)" 2>/dev/null)" "recovered"
+  expect "$1 state" "$(state)" "intact"; expect "$1 visitor status: original row" "$(vstat)" "$IDV"; expect "$1 team status: original row" "$(tstat)" "$IDT"
+  retries_ok "$1"; legacy_ok "$1"; }
+conflicting_restore() {   # $1 label, $2 reference, $3 role
+  fresh "$1 $3: original mapping restored, live row carries a conflicting id"
+  local B0; B0=$(baseline)
+  $P -c "create table public.cf_backup as select * from public.chat_client_id_archive where client_id = '$2'" -c "delete from public.chat_client_id_archive where client_id = '$2'" >/dev/null 2>&1
+  remove; $P -c "alter table public.support_messages drop column client_id cascade" >/dev/null 2>&1; apply
+  expect "$1 lost with the column loss recorded" "$(state)/$(colost)" "lost/t"
+  $P -c "insert into public.chat_client_id_archive select * from public.cf_backup" \
+     -c "update public.support_messages set client_id = '99999999-1111-4111-8111-00000000c1d9' where id = (select message_id from public.cf_backup)" >/dev/null 2>&1
+  expect "$1 the archive matches the original baseline again" "$($P -c "select (select n || '/' || agg from public.chat_ledger_now()) = (select n || '/' || agg from public.chat_identity_state)")" "t"
+  expect "$1 recovery refuses the conflicting live id" "$($P -c "select left(public.chat_identity_recover(), 10)" 2>/dev/null)" "still lost"
+  lost_checks "$1" "$3" "$B0"
+  $P -c "update public.support_messages set client_id = null where id = (select message_id from public.cf_backup)" >/dev/null 2>&1
+  expect "$1 recovery after the live value is corrected" "$($P -c "select left(public.chat_identity_recover(), 9)" 2>/dev/null)" "recovered"
+  expect "$1 state" "$(state)" "intact"; expect "$1 visitor status: original row" "$(vstat)" "$IDV"; expect "$1 team status: original row" "$(tstat)" "$IDT"
+  retries_ok "$1"; legacy_ok "$1"; }
+same_column_loss M "$A" v
+same_column_loss M2 "$B" t
+conflicting_restore N "$A" v
+conflicting_restore N2 "$B" t
 
 psql -X -q -U postgres -d postgres -c "drop database if exists $DB" -c "drop database if exists $TPL" >/dev/null 2>&1
 if [[ $FAILS -gt 0 ]]; then echo "CHAT ID ROLLBACK: $FAILS FAILED"; exit 1; fi

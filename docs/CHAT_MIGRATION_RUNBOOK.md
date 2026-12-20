@@ -43,10 +43,15 @@ While the state is not `intact`:
 
 So neither the apps nor a direct call can duplicate a message whose link was lost. Both apps keep such an attempt unresolved with its text, and pause new replies until recovery. The two-argument functions are unchanged for older app versions.
 
-**Clearing `lost`** happens only through `select public.chat_identity_recover();`:
-- **If the live column is the very column the ledger was verified against**, it is the truth, and the ledger and baseline are rebuilt from it. That means the same `attnum`, recorded in `chat_identity_state.col_attnum`, never recorded as lost, and agreeing with every recorded mapping whose message still exists.
-- **Otherwise** (the column was lost, or was dropped and re-created by hand), recovery succeeds only when the ledger again matches the **original** baseline, which means the missing mappings have been restored into `chat_client_id_archive` from a backup. Otherwise it reports `still lost` and changes nothing.
-- **If there is no baseline at all**, only a database restore helps.
+**Clearing `lost`** happens only through `select public.chat_identity_recover();`, and only by reproducing the **original** baseline (sprint 7). The candidate ledger is the archive, plus live references that have no archived mapping. Those live references count only when the live column is the very column the ledger was verified against: the same `attnum` in `chat_identity_state.col_attnum`, never recorded lost. Recovery succeeds only when all of these hold:
+- **No conflict:** no live non-null id differs from the archived id of the same message.
+- **Nothing unexplained:** no unrecorded live reference sits in an untrusted column.
+- **Baseline reproduced:** the candidate's count and hash sum equal the original baseline. An unchanged column number alone proves nothing.
+- **Correct targets:** every mapping points at its own message.
+
+It then restores the references and revalidates in the same transaction. Otherwise it reports `still lost` with the reason and changes nothing.
+
+Missing mappings have to be restored into `chat_client_id_archive` from a verified backup, and conflicting live values corrected, before recovery can succeed. If there is no baseline at all, only a database restore helps.
 
 ## Transaction boundaries and locks
 
@@ -116,9 +121,11 @@ So neither the apps nor a direct call can duplicate a message whose link was los
   - H: a late failure during re-apply (all or nothing);
   - I/J (sprint 6): a visitor or team mapping missing, loss detected while the column is live, then the column lost and re-applied. Column loss is recorded, recovery refuses and keeps the original baseline, and the original-reference retry stores nothing. After the mapping is restored from a backup, recovery gives back the original rows, with unchanged counts.
   - K: direct reference-bearing calls while lost store, notify and audit nothing;
-  - L: a column dropped and re-created by hand while lost is not trusted.
+  - L: a column dropped and re-created by hand while lost is not trusted;
+  - M/M2 (sprint 7): a visitor or team mapping **and** its live value lost on the same original column. Recovery refuses because the baseline is not reproduced, and retries store, notify and audit nothing. Restoring the mapping recovers the original row.
+  - N/N2: the original mapping is restored but the live row carries a conflicting id. Recovery refuses until the live value is corrected, then gives back the original row.
 
-  With `OLD_REF=797d678` it reproduces the earlier false recoveries; with `OLD_REF=48f4fec` it reproduces the later-loss false recovery and the direct-call duplicates.
+  With `OLD_REF=797d678` it reproduces the earlier false recoveries; with `OLD_REF=48f4fec` it reproduces the later-loss false recovery and the direct-call duplicates; with `OLD_REF=cee796f` it reproduces the same-column and conflicting-restore false recoveries.
 - `supabase/tests/chat_client_ids_test.sql`
 - `supabase/tests/chat_history_pages_test.sql`
 

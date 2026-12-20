@@ -23,9 +23,9 @@
 --     mismatch, a missing ledger, or an earlier 'lost' keeps the state 'lost' (sticky); the status functions then answer
 --     'unknown' (never 'missing') for references they cannot find, so no client resends an attempt whose identity is
 --     unknown. Only public.chat_identity_recover() (database owner only, run by hand) can clear 'lost', and only by
---     verification: from the live column only if it is the same column the ledger was verified against (same attnum,
---     never recorded lost, agreeing with every recorded mapping), otherwise only once the ledger again matches the
---     original baseline (e.g. missing mappings restored from a backup). A column found absent at any re-apply, also
+--     verification against the ORIGINAL baseline (sprint 7): the archive, plus live references of the very column the
+--     ledger was verified against (same attnum, never recorded lost), must reproduce the baseline exactly, with no
+--     conflicting or unexplained live values in either direction (e.g. missing mappings restored from a backup). A column found absent at any re-apply, also
 --     one made while already 'lost', is recorded as lost (sprint 6).
 --   * Sprint 6: while not intact, the reference-bearing writes store nothing for an unmatched reference and answer
 --     'unknown' (an exact stored match still answers 'ok:<id>'), so no client or direct call can duplicate a message
@@ -144,42 +144,61 @@ create or replace function public.chat_ids_intact() returns boolean language sql
 revoke all on function public.chat_ids_intact() from public, anon, authenticated;
 
 -- Explicit, verified recovery (database owner only; never called by the app). Returns what it did.
+-- Sprint 7: recovery always proves the ORIGINAL baseline. The candidate ledger is the archive plus, only when the live
+-- column is the very column the ledger was verified against (same attnum, never recorded lost), live references the
+-- archive does not have. It is accepted only if, in both directions:
+--   * no live non-null reference conflicts with an archived one (same message, different id), and no live reference
+--     outside the candidate exists (an untrusted column's unrecorded values are conflicts, not evidence);
+--   * the candidate's count and hash sum equal the original baseline n/agg (so every original mapping survived:
+--     an unchanged column number alone proves nothing) and every candidate mapping points at its own message.
+-- Otherwise it changes nothing and says why; the status functions keep answering 'unknown'.
 create or replace function public.chat_identity_recover() returns text language plpgsql security definer set search_path = public as $$
-declare st public.chat_identity_state%rowtype; l record; has_col boolean; contradicted bigint;
+declare st public.chat_identity_state%rowtype; l record; has_col boolean; trusted boolean; conflicts bigint := 0; foreign_refs bigint := 0;
+        cand_n bigint; cand_agg bigint; extra_n bigint := 0; extra_agg bigint := 0;
 begin
   select * into st from public.chat_identity_state where id = 1 for update;
   if st.id is null then return 'no ledger state: restore the database from a backup'; end if;
   if st.state <> 'lost' then return 'nothing to recover: ' || st.state; end if;
-  has_col := exists (select 1 from information_schema.columns where table_schema = 'public' and table_name = 'support_messages' and column_name = 'client_id');
-  -- Sprint 6: the live column is trusted only if it is the very column the ledger was verified against (same attnum,
-  -- never recorded lost) and it agrees with every recorded mapping whose message still exists.
-  if has_col then
-    select count(*) into contradicted from public.chat_client_id_archive a join public.support_messages m on m.id = a.message_id
-      where m.thread_user = a.thread_user and m.sender = a.sender and m.client_id is distinct from a.client_id;
-  end if;
-  if has_col and not st.col_lost and st.col_attnum is not null and st.col_attnum = public.chat_col_attnum() and contradicted = 0 then
-    -- the live column was never lost: it is the truth for every surviving message; rebuild the ledger from it
-    delete from public.chat_client_id_archive a where not exists (select 1 from public.support_messages m where m.id = a.message_id and m.client_id = a.client_id and m.thread_user = a.thread_user and m.sender = a.sender);
-    insert into public.chat_client_id_archive (message_id, thread_user, sender, client_id)
-      select id, thread_user, sender, client_id from public.support_messages where client_id is not null on conflict (message_id) do nothing;
-    select * into l from public.chat_ledger_now();
-    update public.chat_identity_state set state = 'intact', n = l.n, agg = l.agg, at = now(), note = 'recovered from the live column' where id = 1;   -- same column: col_attnum unchanged
-    return 'recovered from the live column: ' || l.n || ' references';
-  end if;
   if st.n is null then return 'still lost: no baseline to verify against; restore from a backup'; end if;
-  -- the column was lost: only the ORIGINAL baseline can vouch for the ledger
+  has_col := exists (select 1 from information_schema.columns where table_schema = 'public' and table_name = 'support_messages' and column_name = 'client_id');
+  trusted := has_col and not st.col_lost and st.col_attnum is not null and st.col_attnum = public.chat_col_attnum();
   select * into l from public.chat_ledger_now();
-  if l.n <> st.n or l.agg <> st.agg or l.bad > 0 then
-    return format('still lost: ledger %s/%s, baseline %s/%s, %s bad mappings - restore the missing mappings into chat_client_id_archive from a backup', l.n, l.agg, st.n, st.agg, l.bad);
-  end if;
   if has_col then
-    update public.support_messages m set client_id = a.client_id from public.chat_client_id_archive a
-      where m.id = a.message_id and m.thread_user = a.thread_user and m.sender = a.sender and m.client_id is null;
-    update public.chat_identity_state set state = 'intact', col_lost = false, col_attnum = public.chat_col_attnum(), at = now(), note = 'recovered: ledger matches the original baseline' where id = 1;
-    return 'recovered: ledger matches the original baseline; references restored';
+    -- archived mapping vs live value on the same message: a different non-null id is a conflict
+    select count(*) into conflicts from public.chat_client_id_archive a join public.support_messages m on m.id = a.message_id
+      where m.client_id is not null and m.client_id <> a.client_id;
+    -- live references with no archived mapping: evidence only from the trusted original column
+    select count(*), coalesce(sum(public.chat_id_hash(m.id, m.thread_user, m.sender, m.client_id)), 0) % 4611686018427387904
+      into extra_n, extra_agg from public.support_messages m
+      where m.client_id is not null and not exists (select 1 from public.chat_client_id_archive a where a.message_id = m.id);
+    if not trusted then foreign_refs := extra_n; extra_n := 0; extra_agg := 0; end if;
   end if;
-  update public.chat_identity_state set state = 'removed', col_lost = false, at = now(), note = 'recovered: ledger matches; re-apply the migration' where id = 1;
-  return 'ledger verified; re-apply the migration to restore references';
+  if conflicts > 0 or foreign_refs > 0 then
+    return format('still lost: %s live references conflict with the ledger and %s live references are unrecorded in an untrusted column - resolve them from a verified backup first', conflicts, foreign_refs);
+  end if;
+  cand_n := l.n + extra_n; cand_agg := (l.agg + extra_agg) % 4611686018427387904;
+  if cand_n <> st.n or cand_agg <> st.agg or l.bad > 0 then
+    return format('still lost: ledger %s/%s (with %s trusted live references), original baseline %s/%s, %s bad mappings - restore the missing mappings into chat_client_id_archive from a backup',
+      cand_n, cand_agg, extra_n, st.n, st.agg, l.bad);
+  end if;
+  if not has_col then
+    update public.chat_identity_state set state = 'removed', col_lost = false, at = now(), note = 'recovered: ledger matches; re-apply the migration' where id = 1;
+    return 'ledger verified; re-apply the migration to restore references';
+  end if;
+  insert into public.chat_client_id_archive (message_id, thread_user, sender, client_id)
+    select id, thread_user, sender, client_id from public.support_messages m
+    where m.client_id is not null and not exists (select 1 from public.chat_client_id_archive a where a.message_id = m.id);
+  update public.support_messages m set client_id = a.client_id from public.chat_client_id_archive a
+    where m.id = a.message_id and m.thread_user = a.thread_user and m.sender = a.sender and m.client_id is null;
+  -- revalidate inside the same transaction: every archived mapping is now on its live row and the baseline holds
+  select * into l from public.chat_ledger_now();
+  if l.n <> st.n or l.agg <> st.agg or l.bad > 0 or exists (select 1 from public.chat_client_id_archive a join public.support_messages m on m.id = a.message_id where m.client_id is distinct from a.client_id)
+     or exists (select 1 from public.support_messages m left join public.chat_client_id_archive a on a.message_id = m.id where m.client_id is not null and a.message_id is null) then
+    raise exception 'chat identity recovery: revalidation failed; nothing was changed';
+  end if;
+  update public.chat_identity_state set state = 'intact', col_lost = false, col_attnum = public.chat_col_attnum(), at = now(),
+    note = case when extra_n > 0 then format('recovered: %s mappings from the original column; matches the original baseline', extra_n) else 'recovered: ledger matches the original baseline' end where id = 1;
+  return case when extra_n > 0 then format('recovered: %s mappings from the original column; ledger matches the original baseline', extra_n) else 'recovered: ledger matches the original baseline; references restored' end;
 end $$;
 revoke all on function public.chat_identity_recover() from public, anon, authenticated;
 
