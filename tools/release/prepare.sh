@@ -12,6 +12,8 @@
 #       - transport/auth/HTTP errors, mismatches, unreadable records: blocked
 #   3 rollback pair: previous served app + current worker policy (tools/make_rollback.mjs); errors block
 #   4 verify both trees and the pair, write release-manifest.json (identities, file lists, digests, worker policy)
+#   5 (sprint 7) download the whole previous served file list again: unchanged byte for byte, or blocked
+#   'already live' only for the right repository with served files exactly equal to this build; otherwise blocked
 # Env: GITHUB_SHA, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT, GITHUB_REPOSITORY, PAGES_URL, YALLA_BOOTSTRAP_POLICY, GITHUB_OUTPUT
 # Local test: tests/release_gate_check.py runs this against throw-away git repositories and a loopback web server.
 set -euo pipefail
@@ -31,9 +33,13 @@ head=$(git rev-parse refs/remotes/origin/main)
 set +e; V fetch-served --url "$PAGES_URL" --out "$PREV" --identity "$WORK/prev-identity.json"; rc=$?; set -e
 case $rc in
   0) mode=paired
-     if node -e 'const m=require(process.argv[1]);process.exit(m.source_sha===process.argv[2]&&!m.rollback_of?0:1)' "$WORK/prev-identity.json" "$GITHUB_SHA"; then
-       echo "already live: $GITHUB_SHA is served at $PAGES_URL with every recorded file verified; nothing to publish"; out publish=false; exit 0
-     fi ;;
+     # sprint 7: a no-op only for the right repository AND served files exactly equal to this build
+     set +e; V already-live --identity "$WORK/prev-identity.json" --site "$SITE" --repo "${GITHUB_REPOSITORY:-local}" --source "$GITHUB_SHA"; al=$?; set -e
+     case $al in
+       0) echo "already live: $GITHUB_SHA is served at $PAGES_URL with exactly this build's files; nothing to publish"; out publish=false; exit 0 ;;
+       5) ;;
+       *) fail "the served release record cannot be the previous release of this build (wrong repository or ambiguous identity)" ;;
+     esac ;;
   4) set +e; git ls-remote --exit-code --heads origin gh-pages > /dev/null 2> "$WORK/ls-remote.err"; lr=$?; set -e
      case $lr in
        0) git fetch --no-tags --quiet --depth=1 origin +refs/heads/gh-pages:refs/remotes/origin/gh-pages || fail "the legacy gh-pages branch exists but could not be fetched"
@@ -57,6 +63,8 @@ if [[ $mode == paired ]]; then node tools/make_rollback.mjs "$PREV" "$OUT" > /de
 args=(manifest --site "$SITE" --rollback "$OUT" --mode "$mode" --out release-manifest.json)
 [[ $mode == paired ]] && args+=(--prev "$PREV" --prev-identity "$WORK/prev-identity.json")
 V "${args[@]}" || fail "release verification failed"
+# sprint 7: second full pass over the served previous release (catches a change while this script ran)
+if [[ $mode == paired ]]; then V still-previous --dir . --url "$PAGES_URL" || fail "the served previous release changed during preparation"; fi
 cp release-manifest.json "$SITE/release.json"
 out publish=true; out mode=$mode
 echo "release prepared: $mode against $PAGES_URL"

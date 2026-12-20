@@ -244,7 +244,7 @@ TMP = pathlib.Path(tempfile.mkdtemp(prefix='relgate-'))
 class Site:
     """the public site: serves a directory on loopback; hidden files are not served (like Pages)"""
     def __init__(self, d):
-        self.dir = pathlib.Path(d); self.dir.mkdir(parents=True, exist_ok=True)
+        self.dir = pathlib.Path(d); self.dir.mkdir(parents=True, exist_ok=True); self.after_get = {}
         site = self
         class H(http.server.SimpleHTTPRequestHandler):
             def __init__(s, *a, **k): super().__init__(*a, directory=str(site.dir), **k)
@@ -253,7 +253,10 @@ class Site:
             def send_head(s):
                 p = s.path.split('?')[0]
                 if any(x.startswith('.') for x in p.split('/') if x): s.send_error(404); return None
-                return super().send_head()
+                r = super().send_head()
+                hook = site.after_get.pop(p.lstrip('/'), None)
+                if hook: hook()   # e.g. change the file right after it was read
+                return r
         self.srv = socketserver.ThreadingTCPServer(('127.0.0.1', 0), H); self.srv.daemon_threads = True
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.url = f'http://127.0.0.1:{self.srv.server_address[1]}/'
@@ -312,6 +315,16 @@ def artifact(work, dst, drop_hidden=False):
 IDARGS = lambda head, run_='424242', att='1', repo_='local/yalla': f'--source {head} --run {run_} --attempt {att} --repo {repo_}'
 def clone(src, dst):
     shutil.rmtree(dst, ignore_errors=True); shutil.copytree(src, dst); return pathlib.Path(dst)
+def digest_of(files): import hashlib; return hashlib.sha256(''.join(f'{k}:{files[k]}\n' for k in sorted(files)).encode()).hexdigest()
+def forge(tree, dst, change=None, **fields):
+    """an internally consistent served release: optionally change a file, then rewrite release.json's file list/digest"""
+    import hashlib
+    dst = clone(tree, dst)
+    if change: (dst / change).write_bytes(b'different content')
+    rec = json.loads((dst / 'release.json').read_text())
+    files = {q.relative_to(dst).as_posix(): hashlib.sha256(q.read_bytes()).hexdigest() for q in sorted(dst.rglob('*')) if q.is_file() and q.name != 'release.json'}
+    rec['site']['files'] = files; rec['site']['digest'] = digest_of(files); rec.update(fields)
+    (dst / 'release.json').write_text(json.dumps(rec)); return dst
 def jload(p):
     p = pathlib.Path(p); return json.loads(p.read_text()) if p.exists() else {}
 
@@ -363,6 +376,9 @@ else:
     a = artifact(work, base / 'art')
     check(V(f'artifact --dir {a} {IDARGS(head)}', work).returncode == 0, 'downloaded artifact verifies against its manifest (this repository/source/run/attempt)')
     check(V(f'still-previous --dir {a} --url {pub.url}', work).returncode == 0, 'right before deploying: the previous release is still the one served')
+    (pub.dir / 'photos' / 'giza.webp').write_bytes(b'legacy asset changed')
+    check(V(f'still-previous --dir {a} --url {pub.url}', work).returncode != 0, 'legacy site: an ordinary asset changed after preparation (index.html and sw.js unchanged): deploy refuses')
+    pub.publish(v83_served)
     check(V(f'check-served --url {pub.url} --dir {a}/site --identity yes', work).returncode != 0, 'read-back fails when the deployment did not change the served site (e.g. a branch-only write)')
     pub.publish(a / 'site')
     check(V(f'check-served --url {pub.url} --dir {a}/site --identity yes', work).returncode == 0, 'read-back passes once every file and release.json are served')
@@ -384,6 +400,32 @@ else:
           f'next release pairs against the served release record (source/run/attempt/digest), not the stale branch {r.stderr.strip()[-160:]}')
     check((m2.get('rollback') or {}).get('entry') == 'index-NEW85b.js', 'its pair is built from the served previous app')
 
+    # 3b (sprint 7) already-live needs the right repository and exactly this build's files
+    pub.publish(forge(a / 'site', base / 'forged-bytes', change='photos/giza.webp'))
+    r, out = prepare(base, work, head, pub.url)
+    check(blocked(r, 'wrong repository or ambiguous identity') and 'publish=' not in out, 'same SHA served with different (internally consistent) content: blocked, not "already live"')
+    pub.publish(forge(a / 'site', base / 'forged-repo', repository='other/yalla'))
+    r, out = prepare(base, work, head, pub.url)
+    check(blocked(r, 'wrong repository or ambiguous identity'), 'served record naming another repository (same SHA and bytes): blocked, not "already live"')
+    r, out = prepare(base2, work2, head2, pub.url, run_id='515152')
+    check(blocked(r, 'wrong repository or ambiguous identity'), 'served record naming another repository: no release pairs against it')
+    pub.publish(a / 'site')
+    # 3c (sprint 7) a served file changed while prepare.sh ran (right after its first read): the second pass blocks
+    def mutate():   # replace the file (the read in flight keeps the old bytes), like a deployment landing mid-way
+        t = pub.dir / 'photos' / 'giza.tmp'; t.write_bytes(b'changed during preparation'); os.replace(t, pub.dir / 'photos' / 'giza.webp')
+    pub.after_get['photos/giza.webp'] = mutate
+    r, out = prepare(base2, work2, head2, pub.url, run_id='515153')
+    check(blocked(r, 'changed during preparation') and 'publish=' not in out, 'served file changed during preparation (after it was first read): blocked')
+    pub.after_get.clear(); pub.publish(a / 'site')
+    r, out = prepare(base2, work2, head2, pub.url, run_id='515151')   # back to the normal paired build used below
+    # 3d (sprint 7) ordinary asset changed after preparation, record unchanged: deploy refuses (served-manifest mode)
+    a2x = artifact(work2, base2 / 'art-x')
+    (pub.dir / 'photos' / 'giza.webp').write_bytes(b'changed after preparation')
+    check(V(f'still-previous --dir {a2x} --url {pub.url}', work2).returncode != 0, 'asset changed after preparation under an unchanged release record: deploy refuses')
+    pub.publish(a / 'site')
+    check(V(f'still-previous --dir {a2x} --url {pub.url}', work2).returncode == 0, 'unchanged served release: deploy may go on')
+    check(V(f'artifact --dir {a2x} {IDARGS(head2, run_="515151", att="2")}', work2).returncode != 0,
+          'deploy-only rerun (attempt 2 reusing attempt 1\'s build) fails closed: artifact refused')
     # 4 still-previous refuses when the served release changed between build and deploy
     a2 = artifact(work2, base2 / 'art')
     pub.publish(v83_served)

@@ -20,15 +20,21 @@ Every stage needs the owner's explicit approval.
     - **Nothing served and no branch:** only with the bootstrap policy.
     - **Network, auth or HTTP errors:** block.
   - **Rollback pair:** the previous served app plus the current worker policy (`tools/make_rollback.mjs`; no hidden files, no `.git`, no old record). The old files are byte-identical apart from `sw.js`, and the `-rb-` worker of the same major version is made from the current policy, whose hash is recorded.
-  - **Already live:** if the served record is this SHA (not a rollback) and every file verified, the run publishes nothing. A matching label with different bytes blocks instead.
+  - **Second pass (sprint 7):** after the pair is built, the whole previous served file list is downloaded again and must be unchanged byte for byte, together with the served record. A change during preparation blocks.
+  - **Already live:** the run publishes nothing only when all of these hold:
+    - the served record names this repository and this SHA, and is not a rollback;
+    - its verified served files are exactly this build.
+
+    The same SHA with different content, or a record naming another repository, blocks the release as an ambiguous or wrong identity.
 - **Artifact.** `site`, `rollback-site` and the manifest are uploaded as `release-<sha>-<attempt>` with `include-hidden-files: true` and `if-no-files-found: error`.
 - **Deploy job.** In order:
   1. Re-check that `main` has not moved since approval.
   2. Download this run's own artifact and verify it: repository, source, run and attempt must match exactly, and the site and pair must match their digests and file list.
-  3. Re-check that the previous release is still the one served.
+  3. Re-check, byte for byte, that the previous release is still the one served: the full recorded previous file list plus the served record (repository, source, run, attempt, digest). A legacy site must still have no record.
   4. Deploy exactly the verified `rel/site`.
   5. Read the public site back from the deployment URL. Every file and `release.json` must match, with retries for up to about 10 minutes; otherwise the release fails.
 - **Deterministic retry.** Rerunning repeats every check. A served release is a no-op, and an older SHA is refused as stale.
+- **Recovering a failed deploy: re-run *all* jobs, or start a fresh run (manual dispatch on `main`).** GitHub's "Re-run failed jobs" on `deploy` reuses the earlier build's outputs while the attempt number goes up. The deploy then looks for `release-<sha>-<new attempt>`, finds no such artifact and stops before deploying. That fail-closed result is intended; the run/attempt binding is not weakened. A full re-run rebuilds, re-verifies the served site and uploads the artifact for the new attempt.
 - **Bootstrap policy (new site only).** The repository variable `YALLA_BOOTSTRAP_POLICY=approved-first-release` is accepted only when nothing is served and no `gh-pages` branch exists. The owner removes it after that first release. Yalla already has a live site, so it must stay unset: a served site with no record and no branch is always blocked.
 
 `tests/release_gate_check.py` checks all of this without running a workflow:

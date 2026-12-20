@@ -16,8 +16,14 @@
 //       Validates the site and the pair (old app byte-identical to the verified previous served tree, '-rb-' worker
 //       of the same major built from the current worker policy) and writes the manifest.
 //   still-previous --dir REL --url U
-//       Right before deploying: what is served is still the previous release the pair was built against (the same
-//       served release record, or for a legacy branch-served site the same index.html and sw.js; nothing for bootstrap).
+//       (sprint 7) What is served is still, byte for byte, the previous release the pair was built against: the full
+//       recorded previous file list is downloaded and compared, and the served release record (repository, source,
+//       run, attempt, digest, rollback_of) must be unchanged (legacy site: still no record; bootstrap: still nothing).
+//       Run at the end of prepare.sh (catches changes during preparation) and again right before deploying.
+//   already-live --identity F --site S --repo R --source SHA
+//       exit 0: the served record is this source in this repository (not a rollback) and its verified file list is
+//       exactly the built site; exit 5: another release is served (go on); exit 1: wrong repository, or the same
+//       source served with different content (ambiguous) -> blocked.
 //   artifact --dir REL --source SHA --run ID --attempt N --repo R
 //       A downloaded release artifact: its manifest names exactly this repository/source/run/attempt, and the site
 //       and rollback trees match the recorded digests and file list.
@@ -78,6 +84,16 @@ function pair(rb, prev, policyCode, recordedPolicy) {
 }
 function identityOf(m) { return { repository: m.repository, source_sha: m.source_sha, run_id: String(m.run_id), run_attempt: String(m.run_attempt), site_digest: m.site && m.site.digest, rollback_of: m.rollback_of || null }; }
 
+async function checkFiles(url, files) {
+  const bad = [];
+  for (const k of Object.keys(files).sort()) {
+    if (hidden(k)) continue;
+    let r; try { r = await get(bust(url, k)); } catch (e) { bad.push(`${k}: ${e.message}`); continue; }
+    if (r.status !== 200) bad.push(`${k}: HTTP ${r.status}`); else if (sha(r.body) !== files[k]) bad.push(`${k}: served bytes differ`);
+    if (bad.length > 5) break;
+  }
+  return bad;
+}
 async function checkServed(url, dir, { tries = 1, wait = 0, identity = false } = {}) {
   const files = list(dir); const want = Object.keys(files).filter(k => !hidden(k));
   if (!want.length) die('nothing to check in ' + dir);
@@ -137,7 +153,8 @@ if (cmd === 'served-root') {
     if (!opt['prev-identity'] || !existsSync(opt['prev-identity'])) die('previous served identity missing');
     rollback = pair(opt.rollback, opt.prev, policyCode, null);
     const pf = list(opt.prev);
-    previous = { ...readJson(opt['prev-identity']), served_digest: digestOf(pf), worker_version: version(opt.prev), entry: entry(opt.prev) };
+    previous = { ...readJson(opt['prev-identity']), served_digest: digestOf(pf), worker_version: version(opt.prev), entry: entry(opt.prev), files: pf };
+    if (previous.mode === 'served-manifest' && previous.site_digest !== previous.served_digest) die('previous served tree does not match its served record');
     if (rollback.worker_version.split('-rb-')[0] !== (sv.match(/^yalla-v\d+/) || [])[0]) die(`rollback worker ${rollback.worker_version} does not match the release major ${sv}`);
   } else if (mode === 'bootstrap') {
     if (!existsSync(join(opt.rollback, 'BOOTSTRAP.txt'))) die('bootstrap release without its BOOTSTRAP.txt record');
@@ -154,22 +171,29 @@ if (cmd === 'served-root') {
 } else if (cmd === 'still-previous') {
   const m = readJson(join(opt.dir, 'release-manifest.json')), pv = m.previous || {};
   let r; try { r = await get(bust(opt.url, 'release.json')); } catch (e) { die(e.message); }
-  if (pv.mode === 'served-manifest') {
-    if (r.status !== 200) die('served release.json: HTTP ' + r.status + ' (the previous release is no longer served)');
-    let live; try { live = JSON.parse(r.body.toString('utf8')); } catch (_) { die('served release.json is not valid JSON'); }
-    const li = identityOf(live);
-    for (const k of ['repository', 'source_sha', 'run_id', 'run_attempt', 'site_digest', 'rollback_of']) if (li[k] !== (pv[k] === undefined ? null : pv[k])) die(`served ${k} changed since the pair was built (${li[k]} vs ${pv[k]})`);
-  } else if (pv.mode === 'served-legacy-branch') {
-    if (r.status !== 404) die('a release record is served now; the pair was built against the legacy site');
-    for (const [f, want] of [['index.html', pv.index_sha256], ['sw.js', pv.sw_sha256]]) {
-      let x; try { x = await get(bust(opt.url, f)); } catch (e) { die(e.message); }
-      if (x.status !== 200 || sha(x.body) !== want) die(`served ${f} changed since the pair was built`);
-    }
+  if (pv.mode === 'served-manifest' || pv.mode === 'served-legacy-branch') {
+    if (!pv.files || !Object.keys(pv.files).length || digestOf(pv.files) !== pv.served_digest) die('the manifest has no verified previous file list');
+    if (pv.mode === 'served-manifest') {
+      if (r.status !== 200) die('served release.json: HTTP ' + r.status + ' (the previous release is no longer served)');
+      let live; try { live = JSON.parse(r.body.toString('utf8')); } catch (_) { die('served release.json is not valid JSON'); }
+      const li = identityOf(live);
+      for (const k of ['repository', 'source_sha', 'run_id', 'run_attempt', 'site_digest', 'rollback_of']) if (li[k] !== (pv[k] === undefined ? null : pv[k])) die(`served ${k} changed since the pair was built (${li[k]} vs ${pv[k]})`);
+      if (!live.site || digestOf(live.site.files || {}) !== pv.served_digest) die('the served record no longer lists the previous files');
+    } else if (r.status !== 404) die('a release record is served now; the pair was built against the legacy site');
+    const bad = await checkFiles(opt.url, pv.files);
+    if (bad.length) die(`served site changed since the pair was built (${bad.length} problems): ${bad.slice(0, 5).join('; ')}`);
   } else if (pv.mode === 'bootstrap') {
     let x; try { x = await get(bust(opt.url, '')); } catch (e) { die(e.message); }
     if (x.status !== 404 || r.status !== 404) die('something is served now; the bootstrap release assumed an empty site');
   } else die('unknown previous mode ' + pv.mode);
-  console.log('previous release still served: ' + pv.mode);
+  console.log('previous release still served byte for byte: ' + pv.mode + (pv.files ? ` (${Object.keys(pv.files).length} files)` : ''));
+} else if (cmd === 'already-live') {
+  const id = readJson(opt.identity), sf = list(opt.site);
+  if (id.repository !== opt.repo) die(`the served release record names repository ${id.repository}, not ${opt.repo}`);
+  if (id.source_sha !== opt.source) { console.log('another release is served: ' + id.source_sha); process.exit(5); }
+  if (id.rollback_of) { console.log('a rollback is served (of ' + id.rollback_of + ')'); process.exit(5); }
+  if (id.site_digest !== digestOf(sf)) die(`${opt.source} is served with different content than this build (served digest ${id.site_digest}, built ${digestOf(sf)}): ambiguous identity`);
+  console.log('already live: served files are exactly this build');
 } else if (cmd === 'artifact' || cmd === 'rollback') {
   const rel = opt.dir, mf = join(rel, 'release-manifest.json');
   if (!existsSync(mf)) die('release manifest missing from the artifact (expired or incomplete download)');
