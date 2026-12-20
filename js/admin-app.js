@@ -93,8 +93,15 @@ async function readThread() {
   if (!tt.error && Array.isArray(tt.data)) {
     if (paged) { STAFF_PAGES = true; c.rows = tt.data.slice().reverse(); c.more = tt.data.some(x => x.has_more); c.complete = true; }
     else { c.rows = tt.data; c.more = false; c.complete = tt.data.length < 500; }
-    c.read = 'ok'; c.readAt = Date.now(); return true; }
-  c.read = isDenied(tt.error) ? 'denied' : 'fail'; return false;   // keep the rows already shown (if any)
+    c.read = 'ok'; c.readAt = Date.now(); reviewManual(c, true); return true; }
+  c.read = isDenied(tt.error) ? 'denied' : 'fail'; reviewManual(c, false); return false;   // keep the rows already shown (if any)
+}
+// Sprint 5: a manual choice is only as good as the view it was made on. After every thread read: a failed read resets it
+// to "Not confirmed" (Check again; text kept); a capped/incomplete view keeps only the no-write choices.
+function reviewManual(c, ok) {
+  const p = c.pend; if (!p || p.state !== 'manual') return;
+  if (!ok) { p.state = 'unconfirmed'; p.partial = false; putPend(c.open, p); c.msg = 'Could not refresh the conversation, so your earlier choice was reset. Your text is kept; check again.'; }
+  else if (c.complete === false && !p.partial) { p.partial = true; putPend(c.open, p); }
 }
 let alertMsg = ''; // Phase 11 alerts form status
 
@@ -277,7 +284,7 @@ const VIEWS = {
       <p class="xs muted">Reply in the visitor’s language when you can. Never ask for card numbers or passwords. For emergencies tell them to call 122 (police) or 123 (ambulance) first.</p>
       ${chatState()}
       ${chat.readAt && chat.complete === false ? '<p class="xs muted" role="note">This conversation is long and this server only shows its first 500 messages: newer ones may be missing below.</p>' : ''}
-      ${chat.more ? '<p><button class="btn sec sm" id="msg-older">Show earlier messages</button></p>' : ''}
+      ${chat.more ? `<p><button class="btn sec sm" id="msg-older"${chat.olderBusy ? ' disabled aria-busy="true"' : ''}>Show earlier messages</button></p>` : ''}
       <div class="thread">${chat.readAt ? (chat.rows.map(m => `<div class="tmsg ${m.sender}"><div dir="auto" style="white-space:pre-wrap">${esc(m.body)}</div><div class="xs muted">${m.sender === 'team' ? 'Team' + (m.team_member ? ' · ' + esc(m.team_member) : '') : 'Visitor'} · ${when(m.created_at)} · ${esc(TOPIC_NAME[m.topic] || m.topic)}</div></div>`).join('') || '<div class="empty">No messages in this conversation yet.</div>') : ''}
       ${chat.pend ? `<div class="tmsg team pend" aria-live="polite"><div dir="auto" style="white-space:pre-wrap">${esc(chat.pend.body)}</div><div class="xs muted">${chat.pend.state === 'sending' ? 'Sending…' : '<b>Not confirmed</b>: it may or may not have reached the visitor.'}</div></div>` : ''}</div>
       ${chat.pend && chat.pend.state === 'manual' ? (chat.pend.partial
@@ -549,11 +556,17 @@ function wire() {
     if (e.target.id === 'msg-back') { chat = newChat(null); putOpen(null); paused = false; await load(); render(); return; }
     if (e.target.id === 'msg-retry') { e.target.disabled = true; chat.read = 'loading'; render(); await readThread(); render(); return; }
     if (e.target.id === 'msg-older') {   // earlier messages of a long thread (paged servers)
-      const c = chat, th = c.open, first = c.rows[0]; if (!first) return;
-      e.target.disabled = true;
+      // one request at a time; used only if it still joins the view it was asked for (same thread, same read, same
+      // oldest row); merged by message id, so nothing repeats or leaves a gap; a stale answer is dropped
+      const c = chat, th = c.open, first = c.rows[0], seq = c.rseq; if (!first || c.olderBusy) return;
+      c.olderBusy = true; e.target.disabled = true;
       const r = await settleP(sb.rpc('team_thread_page', { p_user: th, p_before: first.id, p_limit: 200 }));
+      c.olderBusy = false;
       if (chat !== c) return;
-      if (!r.error && Array.isArray(r.data)) { c.rows = [...r.data.slice().reverse(), ...c.rows]; c.more = r.data.some(x => x.has_more); }
+      if (c.rseq === seq && c.rows[0] && c.rows[0].id === first.id && !r.error && Array.isArray(r.data)) {
+        const have = new Set(c.rows.map(m => m.id));
+        c.rows = [...r.data.slice().reverse().filter(m => !have.has(m.id)), ...c.rows]; c.more = r.data.some(x => x.has_more);
+      }
       render(); return;
     }
     if (e.target.id === 'msg-keep') {   // capped view: nothing is resent; the text stays as a draft
@@ -564,7 +577,12 @@ function wire() {
       const c = chat, th = c.open, p = c.pend; if (!p || p.state !== 'manual' || c.busy) return;
       if (e.target.id === 'msg-mine') { c.pend = null; putPend(th, null); c.draft = ''; putDraft(th, ''); c.msg = 'Marked as sent.'; render(); return; }
       if (p.partial) return;   // never "send again" on the strength of a capped list
-      c.pend = null; putPend(th, null); await staffAttempt(c, th, p.body, newCid(), true); return;
+      // re-read first: the choice stands only if the conversation is still complete and readable right now
+      e.target.disabled = true; c.busy = true; c.msg = 'Checking the conversation again…'; render();
+      const ok = await readThread(); c.busy = false;
+      if (chat !== c) return;
+      if (!ok || c.complete === false || c.pend !== p || p.state !== 'manual' || p.partial) { render(); return; }   // reviewManual already downgraded it
+      c.msg = ''; c.pend = null; putPend(th, null); await staffAttempt(c, th, p.body, newCid(), true); return;
     }
     if (e.target.id === 'msg-send' || e.target.id === 'msg-check') {
       const c = chat, th = c.open, ta = document.getElementById('msg-reply');

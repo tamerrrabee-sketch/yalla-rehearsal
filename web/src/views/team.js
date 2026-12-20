@@ -6,7 +6,7 @@ import { V, esc, ic, render, t, topbar, view } from '../legacy/app.js';
 
 const TOPICS = ['general', 'trip', 'booking', 'medical', 'safety'];
 const MAX = 1000;
-let state = { st: 'idle', rows: [], at: 0, acct: null }, timer = null, readSeq = 0;
+let state = { st: 'idle', rows: [], at: 0, acct: null }, timer = null, readSeq = 0, olderBusy = false;
 // Retest H8B: the draft is kept per account (guest or signed in) in this tab's sessionStorage, so a refresh or a
 // re-render never drops it; a send with no answer is "not confirmed" and is checked against the thread before any
 // second send, so the team never gets it twice.
@@ -33,8 +33,16 @@ async function load(quiet) {
   let r; try { r = await window.YC.chatList(); } catch (_) { r = null; }
   if (seq !== readSeq || acct() !== a) return false;   // a newer read, or another account, owns the screen
   state = r && r.ok ? { st: 'ok', rows: r.rows, at: Date.now(), acct: a, more: !!r.more, complete: r.complete !== false } : { ...state, st: 'fail' };   // complete=false: a capped older-server list
+  reviewManual(!!(r && r.ok), a);
   if (view.name === 'team') render();
   return !!(r && r.ok);
+}
+// Sprint 5: a manual choice is only as good as the view it was made on. After every head read: a failed read resets a
+// choice to "Not confirmed" (Check again; text kept); a capped/incomplete view keeps only the no-write choices.
+function reviewManual(ok, a) {
+  const p = view.name === 'team' && view.p; if (!p || !p.pend || p.pend.state !== 'manual' || p.acct !== a) return;
+  if (!ok) { p.pend.state = 'unconfirmed'; p.pend.partial = false; putPend(p.pend, a); p.msg = t('tc9Recheck'); }
+  else if (state.complete === false && !p.pend.partial) { p.pend.partial = true; putPend(p.pend, a); }
 }
 const when = iso => { try { return new Date(iso).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', timeZone: 'Africa/Cairo' }); } catch (_) { return ''; } };
 
@@ -55,7 +63,7 @@ export function install_team_1() {
       : state.st === 'fail' && !state.at ? `<div class="small muted" role="alert">${t('tc8Fail')}</div><button class="btn sec" data-act="tcReload">${t('ctRetry')}</button>`
       : (state.st === 'fail' ? `<div class="small muted" role="alert">${t('tc9Stale', { t: esc(when(new Date(state.at).toISOString())) })} <button class="pill" data-act="tcReload">${t('ctRetry')}</button></div>` : '')
         + (state.at && state.complete === false ? `<div class="small muted" role="note">${t('tc9Capped')}</div>` : '')
-        + (state.more ? `<button type="button" class="pill" data-act="tcOlder">${t('tc9Older')}</button>` : '')
+        + (state.more ? `<button type="button" class="pill" data-act="tcOlder"${olderBusy ? ' disabled aria-busy="true"' : ''}>${t('tc9Older')}</button>` : '')
         + (!rows.length && !p.pend ? `<div class="ask8empty small muted">${t('tc8Empty')}</div>`
         : rows.map(m => `<div class="ask8m ${m.sender === 'visitor' ? 'me' : 'bot'}"><div dir="auto">${esc(m.body)}</div><div class="tc8w">${m.sender === 'team' ? t('tc8Team') + ' · ' : ''}${esc(when(m.created_at))}</div></div>`).join(''))
         + (p.pend ? `<div class="ask8m me"><div dir="auto">${esc(p.pend.body)}</div><div class="tc8w">${p.pend.state === 'sending' ? t('tc8Sending') : `<b>${t('tc9Unconf')}</b>`}</div></div>` : '')
@@ -127,16 +135,28 @@ export function install_team_1() {
     if (again === 'keep') { p.pend = null; putPend(null, a); p.draft = pend.body; putDraft(pend.body, a); p.msg = t('tc9Kept'); render(); return; }   // nothing sent; the text stays as a draft
     if (!again) { p.pend = null; putPend(null, a); p.draft = ''; putDraft('', a); p.msg = t('tc9Marked'); render(); return; }
     if (pend.partial) return;   // never "send again" on the strength of a capped list
-    p.pend = null; return attempt(p, a, pend.body, newCid(), true);   // the person saw the complete conversation: send it once more
+    // re-read first: the choice stands only if the conversation is still complete and readable right now
+    p.busy = true; p.msg = t('tc9Checking'); render();
+    const ok = await load(true); p.busy = false;
+    if (acct() !== a || view.p !== p) return;
+    if (!ok || state.complete === false || p.pend !== pend || pend.state !== 'manual' || pend.partial) { render(); return; }   // reviewManual already downgraded it
+    p.msg = ''; p.pend = null; return attempt(p, a, pend.body, newCid(), true);   // the person saw the complete conversation: send it once more
   }
   document.addEventListener('change', e => { if (e.target && e.target.name === 'tc8t' && view.name === 'team') { view.p.topic = e.target.value; const ta = document.getElementById('tc8-q'); view.p.draft = ta ? ta.value : view.p.draft; render(); } });
   document.addEventListener('input', e => { if (e.target && e.target.id === 'tc8-q' && view.name === 'team') { view.p.draft = e.target.value.slice(0, MAX); putDraft(view.p.draft); } });
   document.addEventListener('click', e => { const el = e.target.closest && e.target.closest('[data-act="tcReload"],[data-act="tcCheck"],[data-act="tcMine"],[data-act="tcAgain"],[data-act="tcKeep"],[data-act="tcOlder"]'); if (!el) return;
     const k = el.dataset.act; if (k === 'tcCheck') send(true); else if (k === 'tcMine') decide(false); else if (k === 'tcAgain') decide(true); else if (k === 'tcKeep') decide('keep'); else if (k === 'tcOlder') older(); else load(); });
-  async function older() {   // earlier messages of a long conversation (paged servers only)
-    const a = acct(), first = state.rows[0]; if (!first || !state.more) return;
+  // Earlier messages (paged servers). One request at a time; the answer is used only if it still joins the view it was
+  // asked for (same account, same head read, same oldest row); rows are merged by message id, so nothing repeats or
+  // leaves a gap. A stale answer is dropped and the button stays, so nothing becomes unreachable.
+  async function older() {
+    if (olderBusy) return;
+    const a = acct(), seq = readSeq, first = state.rows[0]; if (!first || !state.more) return;
+    olderBusy = true; if (view.name === 'team') render();
     let r; try { r = await window.YC.chatList(first.id); } catch (_) { r = null; }
-    if (acct() !== a || !r || !r.ok) return;
-    state = { ...state, rows: [...r.rows, ...state.rows], more: !!r.more }; if (view.name === 'team') render();
+    olderBusy = false;
+    if (acct() !== a || seq !== readSeq || !state.rows[0] || state.rows[0].id !== first.id || !r || !r.ok) { if (view.name === 'team') render(); return; }
+    const have = new Set(state.rows.map(m => m.id));
+    state = { ...state, rows: [...r.rows.filter(m => !have.has(m.id)), ...state.rows], more: !!r.more }; if (view.name === 'team') render();
   }
 }

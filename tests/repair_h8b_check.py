@@ -28,7 +28,7 @@ VFAKE = r"""
 window.__chat = window.__chat || { rows: JSON.parse(sessionStorage.getItem('test-chat-rows') || '[]'), calls: [], next: 'ok', listFail: false };
 window.YC = { enabled: true, user: %s,
   // sprint 4: __chat.paged = newest-first pages of 100 (20261221_02); __chat.legacyCap = older server: oldest 200 only
-  chatList: async (before) => { if (__chat.listFail) return { ok: false };
+  chatList: async (before) => { if (before != null && __chat.olderDelay) await new Promise(r => setTimeout(r, __chat.olderDelay)); __chat.listCalls = (__chat.listCalls || 0) + 1; if (__chat.listFail) return { ok: false };
     const all = JSON.parse(JSON.stringify(__chat.rows)).sort((x, y) => x.id - y.id);
     if (__chat.paged) { const below = all.filter(m => before == null || m.id < before).reverse(); return { ok: true, rows: below.slice(0, 100).reverse(), more: below.length > 100, complete: true }; }
     if (__chat.legacyCap) return before ? { ok: true, rows: [], more: false, complete: false } : { ok: true, rows: all.slice(0, 200), more: false, complete: all.length < 200 };
@@ -314,6 +314,59 @@ async def main():
             await pg.click('#msg-check'); await pg.wait_for_timeout(400)
             check('being restored' in await tv(pg) and await pg.locator('#msg-check').count() == 1 and await rpc_n(pg, 'team_reply') == n0, f'{W} status unknown: stays unresolved, nothing sent')
             await ctx.close()
+            # S12 (sprint 5) the displayed history is authoritative for manual choices; earlier pages never duplicate or leave gaps
+            async def ids_shown(pg): return [int(x) for x in __import__('re').findall(r'hist (\d+)', await pg.inner_text('.thread'))]
+            async def refresh(pg): await pg.click('#rf'); await pg.wait_for_timeout(500)
+            async def manual_full(pg, body):   # an unstored attempt on an older server, then Check on a complete view
+                await open_thread(pg); await pg.fill('#msg-reply', body); await pg.click('#msg-send'); await pg.wait_for_timeout(400)
+                await pg.evaluate("__fakeDb.failRpc={}; 0"); await pg.click('#msg-check'); await pg.wait_for_timeout(400)
+                return await pg.locator('#msg-again').count() == 1
+            # complete-view choice, then the history becomes capped -> only no-write choices remain
+            ctx, pg = await A['open_page'](b, width=width, seed={**S, 'clientIds': False, 'pages': False, 'failRpc': {'team_reply': 'net'}})
+            check(await manual_full(pg, 'Cap later'), f'{W} setup: complete-view choice offered')
+            await pg.evaluate(fill(600)); n0 = await rpc_n(pg, 'team_reply'); await refresh(pg)
+            check(await pg.locator('#msg-again').count() == 0 and await pg.locator('#msg-keep').count() == 1 and await rpc_n(pg, 'team_reply') == n0, f'{W} capped after the choice: "send again" withdrawn, nothing sent')
+            await pg.reload(); await pg.wait_for_timeout(900)
+            check(await pg.locator('#msg-again').count() == 0, f'{W} capped choice stays withdrawn after reload')
+            await ctx.close()
+            # complete-view choice, then a failed read -> back to Not confirmed (Check again), text kept
+            ctx, pg = await A['open_page'](b, width=width, seed={**S, 'clientIds': False, 'failRpc': {'team_reply': 'net'}})
+            check(await manual_full(pg, 'Read fails later'), f'{W} setup: complete-view choice offered')
+            await pg.evaluate("__fakeDb.failRpc={team_thread:'net'}; 0"); n0 = await rpc_n(pg, 'team_reply'); await refresh(pg)
+            check(await pg.locator('#msg-again, #msg-mine').count() == 0 and await pg.locator('#msg-check').count() == 1 and 'Read fails later' in await tv(pg) and await rpc_n(pg, 'team_reply') == n0, f'{W} failed read after the choice: back to Check, text kept, nothing sent')
+            await ctx.close()
+            # "send again" re-reads first: if the view is now capped, nothing is sent
+            ctx, pg = await A['open_page'](b, width=width, seed={**S, 'clientIds': False, 'pages': False, 'failRpc': {'team_reply': 'net'}})
+            check(await manual_full(pg, 'Recheck before resend'), f'{W} setup: complete-view choice offered')
+            await pg.evaluate(fill(600)); n0 = await rpc_n(pg, 'team_reply')
+            await pg.click('#msg-again'); await pg.wait_for_timeout(500)
+            check(await rpc_n(pg, 'team_reply') == n0 and await count_body(pg, 'Recheck before resend') == 0 and await pg.locator('#msg-keep').count() == 1, f'{W} "send again" on a view that became capped: re-read, nothing sent')
+            await ctx.close()
+            # ... and if still complete, it sends exactly once
+            ctx, pg = await A['open_page'](b, width=width, seed={**S, 'clientIds': False, 'failRpc': {'team_reply': 'net'}})
+            check(await manual_full(pg, 'Still complete'), f'{W} setup: complete-view choice offered')
+            n0 = await rpc_n(pg, 'team_reply'); await pg.click('#msg-again'); await pg.wait_for_timeout(500)
+            check(await rpc_n(pg, 'team_reply') == n0 + 1 and await count_body(pg, 'Still complete') == 1, f'{W} "send again" on a still-complete view: exactly one send')
+            await ctx.close()
+            # a delayed earlier page that comes back after a refresh is dropped; every row stays reachable exactly once
+            ctx, pg = await A['open_page'](b, width=width, seed={**S})
+            await pg.evaluate(fill(650)); await open_thread(pg)
+            await pg.evaluate("__fakeDb.olderDelay=1500; 0"); await pg.click('#msg-older'); await pg.wait_for_timeout(150)
+            await pg.evaluate(f"__fakeDb.chat.push({{id:1651,thread_user:{json.dumps(TH)},sender:'visitor',topic:'trip',body:'hist 651',created_at:new Date().toISOString(),read:false}}); 0")
+            await refresh(pg); await pg.wait_for_timeout(1700); await pg.evaluate("__fakeDb.olderDelay=0; 0")
+            for _ in range(10):
+                if not await pg.locator('#msg-older').count(): break
+                await pg.click('#msg-older'); await pg.wait_for_timeout(250)
+            shown = await ids_shown(pg)
+            check(len(shown) == len(set(shown)) and set(range(1, 652)) <= set(shown), f'{W} delayed earlier page + refresh: all 651 rows reachable, none twice (shown {len(shown)}, unique {len(set(shown))}, missing {sorted(set(range(1,652))-set(shown))[:5]})')
+            await ctx.close()
+            # an earlier page pending while switching threads never lands in the other thread
+            ctx, pg = await A['open_page'](b, width=width, seed={**S})
+            await pg.evaluate(fill(650)); await open_thread(pg)
+            await pg.evaluate("__fakeDb.olderDelay=1200; 0"); await pg.click('#msg-older'); await pg.wait_for_timeout(100)
+            await pg.click('#msg-back'); await pg.wait_for_timeout(100); await open_thread(pg, 'u-visitor-chat-1'); await pg.wait_for_timeout(1500)
+            check('hist ' not in await pg.inner_text('.thread'), f'{W} pending earlier page dropped after a thread switch')
+            await ctx.close()
             # S8 refusal: Not sent, text kept
             ctx, pg = await A['open_page'](b, width=width, seed={**S})
             await open_thread(pg); await pg.fill('#msg-reply', 'x' * 5); await pg.evaluate("__fakeDb.failRpc={team_reply:'denied'}"); await pg.click('#msg-send'); await pg.wait_for_timeout(300)
@@ -446,6 +499,63 @@ async def main():
         await pg.evaluate("__chat.next='ok'; __chat.rows.push({id:900,sender:'visitor',topic:'trip',body:'V twin words',created_at:new Date().toISOString(),client_id:null}); 0"); n0 = await pg.evaluate(sends('V twin words'))
         await pg.click('[data-act=tcCheck]'); await pg.wait_for_timeout(400)
         check(await pg.locator('[data-act=tcMine]').count() == 1 and await pg.evaluate(sends('V twin words')) == n0, '[visitor] identical text on an older server: the person decides, nothing automatic')
+        await ctx.close()
+        # (sprint 5) visitor: displayed history authoritative for manual choices; paging without duplicates or gaps
+        import re as _re
+        async def vids(pg, tag): return [int(x) for x in _re.findall(tag + r' (\d+)', await vlog(pg))]
+        async def revisit(pg): await pg.evaluate("YallaApp.go('home',{})"); await pg.wait_for_timeout(150); await vteam(pg); await pg.wait_for_timeout(300)
+        async def vmanual(pg, body):
+            await pg.evaluate("__chat.noIds=true; __chat.next='net'; 0"); await vsend(pg, body)
+            await pg.evaluate("__chat.next='ok'; 0"); await pg.click('[data-act=tcCheck]'); await pg.wait_for_timeout(400)
+            return await pg.locator('[data-act=tcAgain]').count() == 1
+        ctx, pg = await vpage(b, V['GUEST'])
+        await pg.evaluate("for(let i=1;i<=10;i++)__chat.rows.push({id:i,sender:'visitor',topic:'trip',body:'vc '+i,created_at:new Date().toISOString(),client_id:null}); __chat.legacyCap=true; 0"); await vteam(pg)
+        check(await vmanual(pg, 'V cap later'), '[visitor] setup: complete-view choice offered')
+        await pg.evaluate("for(let i=11;i<=260;i++)__chat.rows.push({id:i,sender:'visitor',topic:'trip',body:'vc '+i,created_at:new Date().toISOString(),client_id:null}); 0"); n0 = await pg.evaluate(sends('V cap later'))
+        await revisit(pg)
+        check(await pg.locator('[data-act=tcAgain]').count() == 0 and await pg.locator('[data-act=tcKeep]').count() == 1 and await pg.evaluate(sends('V cap later')) == n0, '[visitor] capped after the choice: "send again" withdrawn, nothing sent')
+        await ctx.close()
+        ctx, pg = await vpage(b, V['GUEST']); await vteam(pg)
+        check(await vmanual(pg, 'V read fails later'), '[visitor] setup: complete-view choice offered')
+        await pg.evaluate("__chat.listFail=true; 0"); n0 = await pg.evaluate(sends('V read fails later')); await revisit(pg)
+        check(await pg.locator('[data-act=tcAgain],[data-act=tcMine]').count() == 0 and await pg.locator('[data-act=tcCheck]').count() == 1 and await pg.evaluate(sends('V read fails later')) == n0, '[visitor] failed read after the choice: back to Check, nothing sent')
+        await ctx.close()
+        ctx, pg = await vpage(b, V['GUEST'])
+        await pg.evaluate("for(let i=1;i<=10;i++)__chat.rows.push({id:i,sender:'visitor',topic:'trip',body:'vr '+i,created_at:new Date().toISOString(),client_id:null}); __chat.legacyCap=true; 0"); await vteam(pg)
+        check(await vmanual(pg, 'V recheck'), '[visitor] setup: complete-view choice offered')
+        await pg.evaluate("for(let i=11;i<=260;i++)__chat.rows.push({id:i,sender:'visitor',topic:'trip',body:'vr '+i,created_at:new Date().toISOString(),client_id:null}); 0"); n0 = await pg.evaluate(sends('V recheck'))
+        await pg.click('[data-act=tcAgain]'); await pg.wait_for_timeout(500)
+        check(await pg.evaluate(sends('V recheck')) == n0 and await pg.locator('[data-act=tcKeep]').count() == 1, '[visitor] "send again" on a view that became capped: re-read, nothing sent')
+        await ctx.close()
+        ctx, pg = await vpage(b, V['GUEST']); await vteam(pg)
+        check(await vmanual(pg, 'V still complete'), '[visitor] setup: complete-view choice offered')
+        n0 = await pg.evaluate(sends('V still complete')); await pg.click('[data-act=tcAgain]'); await pg.wait_for_timeout(500)
+        check(await pg.evaluate(sends('V still complete')) == n0 + 1 and await pg.evaluate(rowsn('V still complete')) == 1, '[visitor] "send again" on a still-complete view: exactly one send')
+        await ctx.close()
+        # delayed earlier page + a new message + revisit: everything reachable once
+        ctx, pg = await vpage(b, V['GUEST'])
+        await pg.evaluate("for(let i=1;i<=650;i++)__chat.rows.push({id:i,sender:i%3?'visitor':'team',topic:'trip',body:'vg '+i,created_at:new Date().toISOString(),client_id:null}); __chat.paged=true; 0"); await vteam(pg)
+        await pg.evaluate("__chat.olderDelay=1500; 0"); await pg.click('[data-act=tcOlder]'); await pg.wait_for_timeout(150)
+        await pg.evaluate("__chat.rows.push({id:651,sender:'team',topic:'trip',body:'vg 651',created_at:new Date().toISOString(),client_id:null}); 0")
+        await revisit(pg); await pg.wait_for_timeout(1700); await pg.evaluate("__chat.olderDelay=0; 0")
+        for _ in range(12):
+            if not await pg.locator('[data-act=tcOlder]').count(): break
+            await pg.click('[data-act=tcOlder]'); await pg.wait_for_timeout(200)
+        shown = await vids(pg, 'vg')
+        check(len(shown) == len(set(shown)) and set(range(1, 652)) <= set(shown), f'[visitor] delayed earlier page + revisit: all 651 reachable, none twice (shown {len(shown)}, unique {len(set(shown))})')
+        await ctx.close()
+        # two quick clicks on "Show earlier messages": one request, no duplicate rows
+        ctx, pg = await vpage(b, V['GUEST'])
+        await pg.evaluate("for(let i=1;i<=650;i++)__chat.rows.push({id:i,sender:'visitor',topic:'trip',body:'vd '+i,created_at:new Date().toISOString(),client_id:null}); __chat.paged=true; 0"); await vteam(pg)
+        await pg.evaluate("__chat.olderDelay=800; __chat.listCalls=0; 0")
+        await pg.evaluate("(()=>{const b=document.querySelector('[data-act=tcOlder]'); b.click(); b.click(); const c=document.querySelector('[data-act=tcOlder]'); if(c) c.click();})(); 0")
+        await pg.wait_for_timeout(1200)
+        calls = await pg.evaluate("__chat.listCalls"); await pg.evaluate("__chat.olderDelay=0; 0")
+        for _ in range(12):
+            if not await pg.locator('[data-act=tcOlder]').count(): break
+            await pg.click('[data-act=tcOlder]'); await pg.wait_for_timeout(200)
+        shown = await vids(pg, 'vd')
+        check(calls == 1 and len(shown) == 650 and len(set(shown)) == 650, f'[visitor] quick double click: one request ({calls}), 650 rows shown once ({len(shown)} / {len(set(shown))})')
         await ctx.close()
         # (retest 2) visitor: unconfirmed message across reload, and a live account change
         for stored in (True, False):
