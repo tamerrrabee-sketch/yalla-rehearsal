@@ -835,7 +835,29 @@ html.big .list-item .small.b{white-space:normal}
 @media(max-width:380px){html.big .cd8food{grid-template-columns:minmax(0,1fr) 88px}html.big .ask8c{grid-template-columns:64px minmax(0,1fr);gap:10px;padding:14px}}
 .cd8exp{grid-template-columns:minmax(0,1fr)}.cd8x{grid-template-columns:120px minmax(0,1fr)}.cd8x h3{overflow-wrap:anywhere;hyphens:auto}
 @media(max-width:380px){html.big .cd8x{grid-template-columns:84px minmax(0,1fr)}html.big .cd8x img{width:84px;height:84px}}
-/* Long words and labels at 320 px with large text and wide fallback fonts: wrap inside their own box (text stays whole and visible) */
-.cd8hl button{overflow-wrap:anywhere;hyphens:auto}.cd8x .pill{max-width:100%;white-space:normal;height:auto;min-height:36px}
+/* "Open place" pills wrap inside their own box at 320 px with large text and wide fallback fonts */
+.cd8x .pill{max-width:100%;white-space:normal;height:auto;min-height:36px}
+/* City Highlights sized by the panel they sit in, not the window. The longest whole word in any language is about
+   10.4 label-ems wide in the widest fallback font, so: a panel wide enough for three photo tiles of at least 11 ems
+   keeps the three-column tiles; a narrower panel (phones, the desktop side column) lists each place as a row with
+   the photo beside its name, which leaves every word room on one line. Words are never split to make them fit;
+   break-word only stops a future name longer than the whole row from spilling out of its button. */
+.cd8about{container:cd8about/inline-size}
+/* Desktop: three columns (overview | gallery | map and plan) only when the page leaves the overview at least
+   one highlight row wide; otherwise the overview and gallery share the first column (large text, 1000-1400 px). */
+main.cd8{container:cd8page/inline-size}
+@media(min-width:1000px){@container cd8page (max-width:939.98px){
+ .cd8grid{grid-template-columns:minmax(0,1fr) 272px}
+ .cd8grid>.cd8about{grid-column:1;grid-row:1}.cd8grid>.cd8g{grid-column:1;grid-row:2}.cd8grid>.cd8side{grid-column:2;grid-row:1/span 2}
+}}
+.cd8hl{font-size:12.5px;grid-template-columns:repeat(auto-fill,minmax(min(100%,15.5em),1fr))}
+.cd8hl button{flex-direction:row;justify-content:flex-start;text-align:start;gap:10px;padding:6px 8px;min-width:0;min-height:56px;overflow-wrap:break-word;hyphens:manual}
+.cd8hl button>span:last-child{min-width:0}
+.cd8hl .cd8hi{flex:none;width:44px;height:44px}
+@container cd8about (min-width:29em){
+ .cd8hl{grid-template-columns:repeat(3,minmax(11em,1fr))}
+ .cd8hl button{flex-direction:column;justify-content:flex-start;text-align:center;gap:6px;padding:6px 4px;min-height:0}
+ .cd8hl .cd8hi{width:52px;height:52px}
+}
 
 .sos-hint{white-space:nowrap;text-align:center}
