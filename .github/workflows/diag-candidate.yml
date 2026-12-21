@@ -1,0 +1,151 @@
+# Diagnostic only (yalla-rehearsal). No deploy: no Pages upload or deployment, no environment, no secrets, read-only
+# token. Starts only on a push to the one branch below (no manual dispatch), and every job is also guarded by repository
+# and ref. Tests check out the exact candidate and baseline SHAs, not this wrapper commit; the runner glue lives under
+# .github/diag on the wrapper commit only.
+name: Diagnose candidate 3dbbcb0 (H8A proof and full suite)
+on:
+  push:
+    branches: ['diag/candidate-3dbbcb0']
+permissions:
+  contents: read
+env:
+  CANDIDATE: 3dbbcb06abb8bb57bf528159981e7ed91a97bed0
+  BASELINE: 8532acfdf3849841efb384a8f7abc058df76dd3a
+jobs:
+  glue-selftest:
+    if: github.repository == 'tamerrrabee-sketch/yalla-rehearsal' && github.ref == 'refs/heads/diag/candidate-3dbbcb0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: glue, persist-credentials: false }
+      - name: Evidence checks turn red when they should (SQL-exit and wrong-failure controls)
+        run: bash glue/.github/diag/glue_selftest.sh
+
+  h8a-proof:
+    needs: glue-selftest
+    if: github.repository == 'tamerrrabee-sketch/yalla-rehearsal' && github.ref == 'refs/heads/diag/candidate-3dbbcb0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: glue, persist-credentials: false }
+      - uses: actions/checkout@v4
+        with: { ref: '${{ env.CANDIDATE }}', path: cand, persist-credentials: false }
+      - uses: actions/checkout@v4
+        with: { ref: '${{ env.BASELINE }}', path: base, persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Build baseline and candidate on this runner (same tools)
+        run: |
+          set -euo pipefail
+          test "$(git -C cand rev-parse HEAD)" = "$CANDIDATE"; test "$(git -C base rev-parse HEAD)" = "$BASELINE"
+          for d in base cand; do (cd $d/web && npm ci && npm run build); done
+          pip install playwright opencv-python-headless numpy pyyaml && python -m playwright install --with-deps chromium
+      - name: H8A baseline vs candidate, controls and traces (exact outcomes, decided by verify_proof.py)
+        env: { DIAG_BASE_DIR: base, DIAG_CAND_DIR: cand, DIAG_GLUE: glue/.github/diag, DIAG_OUT: ev }
+        run: bash glue/.github/diag/run_proof.sh
+      - name: Required evidence files are present
+        if: always()
+        run: bash glue/.github/diag/check_files.sh ev results.tsv proof-verdict.json versions.txt baseline-test-on-baseline-build.log candidate-test-on-candidate-build.log candidate-test-on-baseline-build.log controls-candidate.log controls-baseline.log controls-candidate.json controls-baseline.json trace-baseline.log trace-candidate.log trace-baseline/report.json trace-candidate/report.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: h8a-proof-evidence, path: ev/, retention-days: 14, if-no-files-found: error }
+
+  suite:
+    needs: h8a-proof
+    if: always() && github.repository == 'tamerrrabee-sketch/yalla-rehearsal' && github.ref == 'refs/heads/diag/candidate-3dbbcb0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: glue, persist-credentials: false }
+      - uses: actions/checkout@v4
+        with: { ref: '${{ env.CANDIDATE }}', path: src, fetch-depth: 0, persist-credentials: false }   # full history: repair_h6_real.sh
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Install browser
+        run: pip install playwright opencv-python-headless numpy pyyaml && python -m playwright install --with-deps chromium
+      - name: Every check of test.yml job vite, pages.yml build-output checks, controls, accessibility sweep, two builds
+        env: { DIAG_SRC: src, DIAG_OUT: suite-ev, DIAG_GLUE: glue/.github/diag, DIAG_EXPECT_SHA: '${{ env.CANDIDATE }}' }
+        run: bash glue/.github/diag/run_suite.sh
+      - name: Required evidence files are present
+        if: always()
+        run: bash glue/.github/diag/check_files.sh suite-ev matrix.tsv verdict.txt provenance.txt config.js.as-built build1-inventory.txt build2-inventory.txt h8a-controls-candidate.json h8a-controls-verdict.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: suite-evidence, path: suite-ev/, retention-days: 14, if-no-files-found: error }
+
+  sql:
+    needs: glue-selftest
+    if: github.repository == 'tamerrrabee-sketch/yalla-rehearsal' && github.ref == 'refs/heads/diag/candidate-3dbbcb0'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: glue, persist-credentials: false }
+      - uses: actions/checkout@v4
+        with: { ref: '${{ env.CANDIDATE }}', path: src, persist-credentials: false }
+      - name: Start local PostgreSQL 16 with a pg_net stand-in (as db-tests.yml)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -q postgresql-16 postgresql-contrib-16
+          E=/usr/share/postgresql/16/extension
+          printf "comment = 'test stand-in'\ndefault_version = '1.0'\nrelocatable = true\n" | sudo tee $E/pg_net.control >/dev/null
+          echo "-- empty" | sudo tee $E/pg_net--1.0.sql >/dev/null
+          sudo systemctl start postgresql
+          sudo -u postgres psql -c "alter user postgres password 'postgres'"
+      - name: Migrate, test, roll back, re-apply, test (exit 0 AND exactly 57 TESTS PASSED markers)
+        env: { PGHOST: localhost, PGPASSWORD: postgres }
+        run: |
+          mkdir -p sql-ev; test "$(git -C src rev-parse HEAD)" = "$CANDIDATE"
+          cd src && bash ../glue/.github/diag/sql_check.sh 57 ../sql-ev/sql.log -- bash supabase/tests/run_local.sh
+      - name: Required evidence files are present
+        if: always()
+        run: bash glue/.github/diag/check_files.sh sql-ev sql.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: sql-evidence, path: sql-ev/, retention-days: 14, if-no-files-found: error }
+
+  load-mock:
+    needs: glue-selftest
+    if: github.repository == 'tamerrrabee-sketch/yalla-rehearsal' && github.ref == 'refs/heads/diag/candidate-3dbbcb0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: glue, persist-credentials: false }
+      - uses: actions/checkout@v4
+        with: { ref: '${{ env.CANDIDATE }}', path: src, persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: grafana/setup-k6-action@v1
+        with: { k6-version: '1.4.2' }
+      - name: Load test script checks (mock only, own job)
+        run: |
+          mkdir -p load-ev; test "$(git -C src rev-parse HEAD)" = "$CANDIDATE"
+          cd src && bash ../glue/.github/diag/load_mock.sh ../load-ev/load.log
+      - name: Required evidence files are present
+        if: always()
+        run: bash glue/.github/diag/check_files.sh load-ev load.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: load-mock-evidence, path: load-ev/, retention-days: 14, if-no-files-found: error }
+
+  verdict:
+    needs: [glue-selftest, h8a-proof, suite, sql, load-mock]
+    if: always() && github.repository == 'tamerrrabee-sketch/yalla-rehearsal' && github.ref == 'refs/heads/diag/candidate-3dbbcb0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every job must have succeeded (no failure, cancellation or skip)
+        env:
+          R: ${{ needs.glue-selftest.result }} ${{ needs.h8a-proof.result }} ${{ needs.suite.result }} ${{ needs.sql.result }} ${{ needs.load-mock.result }}
+        run: |
+          echo "glue-selftest h8a-proof suite sql load-mock: $R"
+          for r in $R; do [ "$r" = success ] || { echo "not green: $r"; exit 1; }; done
+          echo "ALL DIAGNOSTIC JOBS GREEN"
