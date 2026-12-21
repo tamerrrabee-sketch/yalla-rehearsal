@@ -835,5 +835,7 @@ html.big .list-item .small.b{white-space:normal}
 @media(max-width:380px){html.big .cd8food{grid-template-columns:minmax(0,1fr) 88px}html.big .ask8c{grid-template-columns:64px minmax(0,1fr);gap:10px;padding:14px}}
 .cd8exp{grid-template-columns:minmax(0,1fr)}.cd8x{grid-template-columns:120px minmax(0,1fr)}.cd8x h3{overflow-wrap:anywhere;hyphens:auto}
 @media(max-width:380px){html.big .cd8x{grid-template-columns:84px minmax(0,1fr)}html.big .cd8x img{width:84px;height:84px}}
+/* Long words and labels at 320 px with large text and wide fallback fonts: wrap inside their own box (text stays whole and visible) */
+.cd8hl button{overflow-wrap:anywhere;hyphens:auto}.cd8x .pill{max-width:100%;white-space:normal;height:auto;min-height:36px}
 
 .sos-hint{white-space:nowrap;text-align:center}
