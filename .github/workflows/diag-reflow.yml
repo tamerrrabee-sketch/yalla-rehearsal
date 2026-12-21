@@ -1,0 +1,76 @@
+# Diagnostic only (yalla-rehearsal): the two reflow cases and the unchanged 180-case reflow matrix for candidate
+# ed93f3e on a GitHub-hosted Ubuntu 26.04 x64 runner, with the runner's native fonts and Playwright 1.66.1 with its
+# bundled Chromium. No deploy: no Pages upload or deployment, no environment, no secrets, no database, read-only token,
+# no stored checkout credentials. Starts only on a push to the one branch below (no manual dispatch); the job is also
+# guarded by repository and ref. The candidate is fetched by exact SHA (depth 2) and its commit, tree and parent are
+# verified. Any failed helper, invalid or missing evidence, or failed matrix makes the job red; evidence is uploaded
+# even on failure.
+name: Diagnose reflow ed93f3e (no deploy)
+on:
+  push:
+    branches: ['diag/reflow-ed93f3e']
+permissions:
+  contents: read
+env:
+  CANDIDATE: ed93f3e7e8b9fbb143488e267e413930a34eff38
+  CANDIDATE_TREE: 5a7a11161a064ba4565a58f48294c5dda5d6cea5
+  CANDIDATE_PARENT: 3dbbcb06abb8bb57bf528159981e7ed91a97bed0
+jobs:
+  reflow:
+    if: github.repository == 'tamerrrabee-sketch/yalla-rehearsal' && github.ref == 'refs/heads/diag/reflow-ed93f3e'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: glue, persist-credentials: false }
+      - uses: actions/checkout@v4
+        with: { ref: '${{ env.CANDIDATE }}', path: src, fetch-depth: 2, persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Provenance (exact candidate commit, tree and parent; Ubuntu 26.04 x64 runner)
+        run: |
+          set -euo pipefail; mkdir -p ev
+          { echo "repository=$GITHUB_REPOSITORY ref=$GITHUB_REF wrapper_sha=$GITHUB_SHA run_id=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT"
+            echo "candidate=$(git -C src rev-parse HEAD) tree=$(git -C src rev-parse 'HEAD^{tree}') parent=$(git -C src rev-parse HEAD^)"
+            echo "runner_image=${ImageOS:-unset} ${ImageVersion:-unset} arch=$RUNNER_ARCH"; grep -E '^(PRETTY_NAME|VERSION_ID)=' /etc/os-release; uname -srm
+            echo "node=$(node -v) python=$(python -V 2>&1)"; } > ev/provenance.txt
+          cat ev/provenance.txt
+          test "$(git -C src rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git -C src rev-parse 'HEAD^{tree}')" = "$CANDIDATE_TREE"
+          test "$(git -C src rev-parse HEAD^)" = "$CANDIDATE_PARENT"
+          test "${ImageOS:-}" = ubuntu26; test "$RUNNER_ARCH" = X64
+      - name: Build with blank config
+        run: |
+          set -euo pipefail
+          cd src/web && npm ci && npm run build
+          sha256sum dist/config.js > ../../ev/config.js.as-built.sha256
+          printf 'window.YALLA_CONFIG={};\n' > dist/config.js
+          (cd dist && find . -type f -print0 | sort -z | xargs -0 sha256sum) > ../../ev/build-inventory.txt
+          grep -o "const VERSION = 'yalla-v[^']*'" dist/sw.js >> ../../ev/provenance.txt
+      - name: Playwright 1.66.1 with its bundled Chromium and the runner's native fonts
+        run: |
+          set -euo pipefail
+          pip install playwright==1.66.1
+          python -m playwright install --with-deps chromium
+          python -c 'import importlib.metadata as m; print("playwright", m.version("playwright"))' >> ev/provenance.txt
+          python -c 'from playwright.sync_api import sync_playwright as s; p = s().start(); b = p.chromium.launch(); print("chromium", b.version); b.close(); p.stop()' >> ev/provenance.txt
+          ls ~/.cache/ms-playwright >> ev/provenance.txt
+          { for f in sans-serif serif monospace Inter "Space Grotesk" Fraunces "IBM Plex Sans Arabic" system-ui; do echo "fc-match '$f': $(fc-match "$f")"; done
+            echo "--- fc-list (family : file)"; fc-list : family file | sort; } > ev/fonts.txt
+          cat ev/provenance.txt; head -8 ev/fonts.txt
+      - name: Both reflow cases (2 repeats each, 500 ms and settled) and the unchanged 180-case matrix
+        run: bash glue/.github/diag/run_reflow_diag.sh src glue/.github/diag ev
+      - name: Required evidence files are present
+        if: always()
+        run: |
+          bash glue/.github/diag/check_files.sh ev provenance.txt fonts.txt build-inventory.txt config.js.as-built.sha256 results.tsv \
+            case-de.log case-ru.log reflow-matrix.log evidence.log cases/de.json cases/ru.json \
+            cases/de-sinai-r1-500ms.png cases/de-sinai-r1-settled.png cases/de-sinai-r1-settled-targets.png \
+            cases/de-sinai-r2-500ms.png cases/de-sinai-r2-settled.png cases/de-sinai-r2-settled-targets.png \
+            cases/ru-luxor-r1-500ms.png cases/ru-luxor-r1-settled.png cases/ru-luxor-r1-settled-targets.png \
+            cases/ru-luxor-r2-500ms.png cases/ru-luxor-r2-settled.png cases/ru-luxor-r2-settled-targets.png
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: reflow-evidence, path: ev/, retention-days: 14, if-no-files-found: error }
